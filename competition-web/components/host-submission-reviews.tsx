@@ -50,7 +50,7 @@ export function HostSubmissionReviews() {
     setMessage(
       data.reviews.length || data.failures?.length
         ? "Private checks for this round's submissions."
-        : "No submissions yet.",
+        : "Nothing to check. Entries are hidden once listening starts.",
     );
   }
   useEffect(() => {

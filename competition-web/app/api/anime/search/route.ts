@@ -14,14 +14,15 @@ export async function POST(request: Request) {
   const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return privateJson({ results: [] });
   try {
-    const allowed = await withCurrentUser(async (db, userId) => {
-      const result = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["search", sha256(userId), 40, 3600],
-      );
-      return result.rows[0]?.allowed === true;
-    });
-    if (!allowed) throw new SafeDatabaseError("RATE_LIMITED");
+    await withCurrentUser(
+      async () => undefined,
+      (userId) => ({
+        action: "search",
+        subject: sha256(userId),
+        limit: 40,
+        windowSeconds: 3600,
+      }),
+    );
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 6000);
     try {

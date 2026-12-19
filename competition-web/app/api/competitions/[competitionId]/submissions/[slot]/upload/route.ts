@@ -55,37 +55,40 @@ export async function POST(
           : "mp4";
   const objectKey = `${randomBytes(16).toString("hex")}/${randomBytes(16).toString("hex")}.${extension}`;
   try {
-    const result = await withCurrentUser(async (db, userId, accessToken) => {
-      const limit = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["upload", sha256(userId), 30, 3600],
-      );
-      if (!limit.rows[0]?.allowed) throw new Error("RATE_LIMITED");
-      const { rows } = await db.query<{
-        upload_id: string;
-        storage_key: string;
-        old_storage_key: string | null;
-        max_upload_bytes: string;
-        min_clip_seconds: string;
-        max_clip_seconds: string;
-        normalize_loudness: boolean;
-      }>(
-        "select * from private.start_submission_upload($1,$2::smallint,$3,$4::bigint,$5,$6::bigint,$7::numeric,$8)",
-        [
-          competitionId,
-          slot,
-          parsed.data.franchise,
-          parsed.data.anilistId,
-          parsed.data.ostTitle,
-          parsed.data.bytes,
-          parsed.data.durationSeconds,
-          objectKey,
-        ],
-      );
-      const info = rows[0];
-      if (!info) throw new Error("RESOURCE_UNAVAILABLE");
-      return { ...info, userId, accessToken };
-    });
+    const result = await withCurrentUser(
+      async (db, userId, accessToken) => {
+        const { rows } = await db.query<{
+          upload_id: string;
+          storage_key: string;
+          old_storage_key: string | null;
+          max_upload_bytes: string;
+          min_clip_seconds: string;
+          max_clip_seconds: string;
+          normalize_loudness: boolean;
+        }>(
+          "select * from private.start_submission_upload($1,$2::smallint,$3,$4::bigint,$5,$6::bigint,$7::numeric,$8)",
+          [
+            competitionId,
+            slot,
+            parsed.data.franchise,
+            parsed.data.anilistId,
+            parsed.data.ostTitle,
+            parsed.data.bytes,
+            parsed.data.durationSeconds,
+            objectKey,
+          ],
+        );
+        const info = rows[0];
+        if (!info) throw new Error("RESOURCE_UNAVAILABLE");
+        return { ...info, userId, accessToken };
+      },
+      (userId) => ({
+        action: "upload",
+        subject: sha256(userId),
+        limit: 30,
+        windowSeconds: 3600,
+      }),
+    );
     const storage = new SupabasePrivateObjectStore();
     const upload = await storage.signedUploadUrl(result.storage_key);
     if (result.old_storage_key)

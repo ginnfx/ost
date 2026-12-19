@@ -52,10 +52,10 @@ class Client:
     # --- people -----------------------------------------------------------------
 
     def get_people(self) -> list[models.Person]:
-        return [models.Person(**p) for p in self._get("people")]
+        return [models.from_wire(models.Person, p) for p in self._get("people")]
 
     def add_person(self, name: str) -> models.Person:
-        return models.Person(**self._send("POST", "people", {"name": name}))
+        return models.from_wire(models.Person, self._send("POST", "people", {"name": name}))
 
     def delete_person(self, person_id: int) -> None:
         self._send("DELETE", f"people/{person_id}")
@@ -63,13 +63,13 @@ class Client:
     # --- osts -------------------------------------------------------------------
 
     def get_osts(self) -> list[models.Ost]:
-        return [models.Ost(**o) for o in self._get("osts")]
+        return [models.from_wire(models.Ost, o) for o in self._get("osts")]
 
     def add_ost(self, title: str, submitter_id: int, source: Optional[str] = None,
                 external_link: Optional[str] = None) -> models.Ost:
         body = {"title": title, "submitter_id": submitter_id, "source": source,
                 "external_link": external_link}
-        return models.Ost(**self._send("POST", "osts", body))
+        return models.from_wire(models.Ost, self._send("POST", "osts", body))
 
     def delete_ost(self, ost_id: int) -> None:
         self._send("DELETE", f"osts/{ost_id}")
@@ -77,20 +77,20 @@ class Client:
     # --- history ----------------------------------------------------------------
 
     def get_history(self) -> list[models.HistoryEntry]:
-        return [models.HistoryEntry(**h) for h in self._get("history")]
+        return [models.from_wire(models.HistoryEntry, h) for h in self._get("history")]
 
     def history_matches(self, title: str = "", source: Optional[str] = None) -> list[models.HistoryEntry]:
         params = {"title": title}
         if source is not None:
             params["source"] = source
-        return [models.HistoryEntry(**h) for h in self._get("history/matches", **params)]
+        return [models.from_wire(models.HistoryEntry, h) for h in self._get("history/matches", **params)]
 
     # --- ratings ----------------------------------------------------------------
 
     def get_ratings(self, rater_id: Optional[int] = None) -> list[models.Rating]:
         if rater_id is not None:
-            return [models.Rating(**r) for r in self._get("ratings", rater_id=rater_id)]
-        return [models.Rating(**r) for r in self._get("ratings")]
+            return [models.from_wire(models.Rating, r) for r in self._get("ratings", rater_id=rater_id)]
+        return [models.from_wire(models.Rating, r) for r in self._get("ratings")]
 
     def put_rating(self, ost_id: int, rater_id: int, score: Optional[float]) -> None:
         self._send("PUT", "ratings", {"ost_id": ost_id, "rater_id": rater_id, "score": score})
@@ -111,13 +111,13 @@ class Client:
     # --- notes ------------------------------------------------------------------
 
     def get_notes(self) -> list[models.Note]:
-        return [models.Note(**n) for n in self._get("notes")]
+        return [models.from_wire(models.Note, n) for n in self._get("notes")]
 
     def add_note(self, title: str, note: Optional[str]) -> models.Note:
-        return models.Note(**self._send("POST", "notes", {"title": title, "note": note}))
+        return models.from_wire(models.Note, self._send("POST", "notes", {"title": title, "note": note}))
 
     def patch_note(self, note_id: int, **fields) -> models.Note:
-        return models.Note(**self._send("PATCH", f"notes/{note_id}", fields))
+        return models.from_wire(models.Note, self._send("PATCH", f"notes/{note_id}", fields))
 
     def delete_note(self, note_id: int) -> None:
         self._send("DELETE", f"notes/{note_id}")
@@ -125,16 +125,27 @@ class Client:
     # --- leaderboard / elimination ------------------------------------------------
 
     def get_leaderboard(self) -> list[models.RankEntry]:
-        return [models.RankEntry(ost=models.Ost(**r["ost"]), **{k: v for k, v in r.items() if k != "ost"})
+        return [models.from_wire(models.RankEntry, {**r, "ost": models.from_wire(models.Ost, r["ost"])})
                 for r in self._get("leaderboard")]
 
     def get_elimination(self) -> models.EliminationBoard:
-        return models.EliminationBoard(
-            **{k: v for k, v in self._get("elimination").items() if k in models.EliminationBoard.__dataclass_fields__}
-        )
+        return self._parse_board(self._get("elimination"))
 
     def put_threshold(self, threshold: int) -> models.EliminationBoard:
-        return models.EliminationBoard(**self._send("PUT", "elimination/threshold", {"threshold": threshold}))
+        return self._parse_board(self._send("PUT", "elimination/threshold", {"threshold": threshold}))
+
+    def _parse_board(self, data: dict) -> models.EliminationBoard:
+        def many(cls, rows):
+            return [models.from_wire(cls, row) for row in rows]
+
+        slices = [{**s, "tallies": many(models.SliceTally, s.get("tallies", []))}
+                  for s in data.get("slices", [])]
+        return models.from_wire(models.EliminationBoard, {
+            **data,
+            "slices": many(models.RankSlice, slices),
+            "eliminated": many(models.Elimination, data.get("eliminated", [])),
+            "survivors": many(models.Survivor, data.get("survivors", [])),
+        })
 
     # --- batches -----------------------------------------------------------------
 
@@ -145,7 +156,7 @@ class Client:
                 models.BatchGroup(
                     index=g["index"], day=g["day"],
                     slots=[models.BatchSlot(slot=s["slot"], pinned=s["pinned"],
-                                            ost=models.Ost(**s["ost"])) for s in g["slots"]],
+                                            ost=models.from_wire(models.Ost, s["ost"])) for s in g["slots"]],
                 )
                 for g in data.get("batches", [])
             ],
@@ -163,24 +174,24 @@ class Client:
     # --- player ------------------------------------------------------------------
 
     def play(self, ost_id: int) -> models.PlaybackState:
-        return models.PlaybackState(**self._send("POST", "player/play", {"ost_id": ost_id}))
+        return models.from_wire(models.PlaybackState, self._send("POST", "player/play", {"ost_id": ost_id}))
 
     def pause(self) -> models.PlaybackState:
-        return models.PlaybackState(**self._send("POST", "player/pause"))
+        return models.from_wire(models.PlaybackState, self._send("POST", "player/pause"))
 
     def seek(self, position: float) -> models.PlaybackState:
-        return models.PlaybackState(**self._send("POST", "player/seek", {"position": position}))
+        return models.from_wire(models.PlaybackState, self._send("POST", "player/seek", {"position": position}))
 
     def stop(self) -> models.PlaybackState:
-        return models.PlaybackState(**self._send("POST", "player/stop"))
+        return models.from_wire(models.PlaybackState, self._send("POST", "player/stop"))
 
     # --- covers ------------------------------------------------------------------
 
     def cover_candidates(self, ost_id: int) -> list[models.CoverCandidate]:
-        return [models.CoverCandidate(**c) for c in self._get(f"osts/{ost_id}/cover/candidates")]
+        return [models.from_wire(models.CoverCandidate, c) for c in self._get(f"osts/{ost_id}/cover/candidates")]
 
     def set_cover(self, ost_id: int, image_url: str) -> models.Ost:
-        return models.Ost(**self._send("POST", f"osts/{ost_id}/cover", {"image_url": image_url}))
+        return models.from_wire(models.Ost, self._send("POST", f"osts/{ost_id}/cover", {"image_url": image_url}))
 
 
 class WsPump:

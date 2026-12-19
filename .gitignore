@@ -62,3 +62,7 @@ GlowEffectKit-main/
 
 # Local-only scratch / generated files
 competition-web/tokens.json
+
+# Live2D Cubism Core is proprietary (Live2D Proprietary Software License); never publish it in this public repo.
+# Download Cubism SDK for Native from live2d.com and extract its Core/ folder here locally.
+OSTTracker/Vendor/Cubism/Core/

@@ -3,6 +3,7 @@
 import { startAuthentication } from "@simplewebauthn/browser";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { nativeAuthorizationBody } from "@/lib/native-auth";
 
 export function PasskeyLogin() {
   const router = useRouter();
@@ -41,7 +42,7 @@ export function PasskeyLogin() {
         const authorization = await fetch("/api/auth/native/authorize", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: "{}",
+          body: JSON.stringify(nativeAuthorizationBody(window.location.search)),
           cache: "no-store",
         });
         if (!authorization.ok)

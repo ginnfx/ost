@@ -14,6 +14,8 @@ from typing import Optional
 class Person:
     id: int
     name: str
+    instagram_username: Optional[str] = None
+    instagram_aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,9 @@ class HistoryEntry:
     batch_label: Optional[str]
     sender: Optional[str]
     created_at: str
+    rank: Optional[int] = None
+    score: Optional[float] = None
+    demo: bool = False  # from a demo ranking: shown, never counted
 
 
 @dataclass(frozen=True)

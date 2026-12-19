@@ -15,6 +15,7 @@ struct IOSRootView: View {
     @State private var showVisualizer = false
     @State private var morePath: [MoreDestination] = []
     @State private var keyboardVisible = false
+    @State private var showFloatingAssistant = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(Theme.presetKey) private var themePreset = "emerald"
@@ -76,6 +77,15 @@ struct IOSRootView: View {
                 .zIndex(4)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            if !keyboardVisible && !isShowingAssistant {
+                FloatingAssistantOverlay(store: store, isOpen: $showFloatingAssistant,
+                                         panelWidth: 410, panelHeight: 520)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, showsPlayer ? 132 : 102)
+                    .zIndex(6)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.88, anchor: .bottomTrailing).combined(with: .opacity), removal: .scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity)))
+            }
         }
         .background(Theme.bg)
         .tint(Theme.accent)
@@ -83,6 +93,7 @@ struct IOSRootView: View {
         .animation(Theme.motion(.feedback, reduceMotion: reduceMotion), value: store.playback?.status)
         .animation(Theme.motion(.feedback, reduceMotion: reduceMotion), value: store.lastError)
         .animation(Theme.motion(.overlay, reduceMotion: reduceMotion), value: attract.isActive)
+        .animation(Theme.motion(.overlay, reduceMotion: reduceMotion), value: isShowingAssistant)
         .sheet(item: $addOstRequest) { request in
             AddOstView(store: store, defaultSubmitterID: request.submitterID)
         }
@@ -95,6 +106,9 @@ struct IOSRootView: View {
         .onChange(of: tab) { _, _ in
             SoundKit.shared.play(.tabSwitch)
             HapticKit.selection()
+        }
+        .onChange(of: isShowingAssistant) { _, isShowing in
+            if isShowing { showFloatingAssistant = false }
         }
         .onChange(of: store.lastError) { _, error in
             if error != nil { HapticKit.notification(.error) }
@@ -116,6 +130,10 @@ struct IOSRootView: View {
     private var showsPlayer: Bool {
         guard let playback = store.playback, store.nowPlayingEntry != nil else { return false }
         return playback.status == .playing || playback.status == .paused || playback.status == .resolving
+    }
+
+    private var isShowingAssistant: Bool {
+        tab == .settings && morePath.last == .assistant
     }
 
     private func tabPage<Content: View>(_ content: Content, showMiniPlayer: Bool = true) -> some View {
@@ -174,7 +192,11 @@ struct IOSRootView: View {
                     moreGroup("Your data", rows: [
                         (.stats, "Stats", AppTab.stats.systemImage),
                         (.batches, "Batches", AppTab.batches.systemImage),
+                        (.collector, "Collector", AppTab.collector.systemImage),
                         (.history, "History", AppTab.history.systemImage),
+                    ])
+                    moreGroup("Explore", rows: [
+                        (.assistant, "Listening assistant", AppTab.assistant.systemImage),
                     ])
                     moreGroup("App", rows: [
                         (.settings, "Settings", AppTab.settings.systemImage),
@@ -191,7 +213,9 @@ struct IOSRootView: View {
                     switch destination {
                     case .stats: StatsView(store: store)
                     case .batches: BatchesView(store: store)
+                    case .collector: Text("Collector is available on the Mac where iPhone Mirroring runs.")
                     case .history: HistoryView(store: store)
+                    case .assistant: ListeningAssistantView(store: store)
                     case .settings: SettingsView()
                     case .macConnection: MacConnectionView()
                     }
@@ -238,13 +262,15 @@ struct IOSRootView: View {
 }
 
 private enum MoreDestination: Hashable {
-    case stats, batches, history, settings, macConnection
+    case stats, batches, collector, history, assistant, settings, macConnection
 
     var title: String {
         switch self {
         case .stats: "Stats"
         case .batches: "Batches"
+        case .collector: "Collector"
         case .history: "History"
+        case .assistant: "Listening assistant"
         case .settings: "Settings"
         case .macConnection: "Mac connection"
         }

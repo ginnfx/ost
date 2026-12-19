@@ -6,12 +6,14 @@ import Foundation
 nonisolated enum BackendError: LocalizedError {
     case badStatus(Int, path: String)
     case healthTimeout
+    case unsupported
 
     var errorDescription: String? {
         switch self {
         case .badStatus(401, _): "The pairing code is incorrect."
         case .badStatus(let status, let path): "The Mac returned HTTP \(status) for \(path)."
         case .healthTimeout: "The Mac did not respond. Check its address and local network access."
+        case .unsupported: "This action isn't available on this device."
         }
     }
 }
@@ -22,6 +24,11 @@ nonisolated struct RoundArchive: Codable, Sendable, Identifiable {
     let ostCount: Int
     let restoredAt: String?
     let name: String
+}
+
+nonisolated struct HistoryDemoChange: Encodable, Sendable {
+    let label: String
+    let demo: Bool
 }
 
 nonisolated struct HistoryLabelRename: Encodable, Sendable {
@@ -152,12 +159,21 @@ actor BackendClient: OSTBackend {
 
     // MARK: - REST (1:1 with the contract)
 
+    func importCollectorBatch(_ request: CollectorBatchRequest) async throws -> CollectorBatchResponse {
+        try await send("POST", "/collector/import", body: request)
+    }
+    func rollbackCollectorBatch(_ importID: String) async throws {
+        _ = try await run(request("POST", "/collector/import/\(importID)/rollback"))
+    }
     func people() async throws -> [Person] { try await get("/people") }
 
     func addPerson(name: String) async throws -> Person {
         try await send("POST", "/people", body: NewPerson(name: name))
     }
 
+    func updateInstagramIdentity(personID: Int, username: String?, aliases: [String]) async throws -> Person {
+        try await send("PUT", "/people/\(personID)/instagram", body: InstagramIdentityUpdate(username: username, aliases: aliases))
+    }
     func deletePerson(id: Int) async throws {
         _ = try await run(request("DELETE", "/people/\(id)"))
     }
@@ -252,6 +268,12 @@ actor BackendClient: OSTBackend {
     func renameHistoryLabel(from oldLabel: String, to newLabel: String) async throws {
         _ = try await run(request("PATCH", "/history/label", body: try encoder.encode(
             HistoryLabelRename(oldLabel: oldLabel, newLabel: newLabel)
+        )))
+    }
+
+    func setHistoryDemo(label: String, demo: Bool) async throws {
+        _ = try await run(request("PATCH", "/history/demo", body: try encoder.encode(
+            HistoryDemoChange(label: label, demo: demo)
         )))
     }
 

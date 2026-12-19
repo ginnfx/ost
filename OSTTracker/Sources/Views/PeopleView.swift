@@ -102,19 +102,26 @@ struct PeopleView: View {
                                 HStack(spacing: 12) {
                                     Circle().fill(Theme.personAccent(person.id))
                                         .frame(width: 10, height: 10)
-                                    Text(person.name)
-                                        .font(.ostBody(15, weight: .semibold))
-                                        .foregroundStyle(Theme.textPrimary)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(person.name)
+                                            .font(.ostBody(15, weight: .semibold))
+                                            .foregroundStyle(Theme.textPrimary)
+                                        if let username = person.instagramUsername {
+                                            Text("@\(username)").font(.ostBody(11)).foregroundStyle(Theme.textDim)
+                                        } else {
+                                            Text("Assign username").font(.ostBody(11)).foregroundStyle(Theme.accent)
+                                        }
+                                    }
                                     Spacer()
                                     let count = store.leaderboard.filter { $0.ost.submitterId == person.id }.count
-                                    Text("\(count) OSTs")
+                                    Text(count == 1 ? "1 OST" : "\(count) OSTs")
                                         .font(.ostBody(12))
                                         .foregroundStyle(Theme.textDim)
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(Theme.textDim)
                                 }
-                                .padding(16)
+            .padding(16)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -129,6 +136,7 @@ struct PeopleView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollDismissesKeyboard(.interactively)
+        .assistantClearance()
         .sheet(item: $selectedPerson) { person in
             PersonProfileView(store: store, person: person)
                 #if os(iOS)
@@ -151,6 +159,10 @@ private struct PersonProfileView: View {
     let person: Person
     @Environment(\.dismiss) private var dismiss
     @State private var confirmingDelete = false
+    @State private var instagramUsername = ""
+    @State private var instagramAliases = ""
+    @State private var identityStatus = ""
+    @State private var isSuggested = false
 
     private var submissions: [RankEntry] {
         store.leaderboard.filter { $0.ost.submitterId == person.id }
@@ -178,6 +190,42 @@ private struct PersonProfileView: View {
                         let average = givenScores.isEmpty ? "—" : String(format: "%.1f", givenScores.reduce(0, +) / Double(givenScores.count))
                         profileStat("Avg given", average)
                     }
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("Assign username", systemImage: "at")
+                                .font(.ostDisplay(14, weight: .semibold))
+                            Spacer()
+                            if isSuggested { Text("Suggested · review before saving").font(.ostBody(10)).foregroundStyle(Theme.accent) }
+                        }
+                        Text("Connect this person to a username found in History. You can change it or enter another username.")
+                            .font(.ostBody(11)).foregroundStyle(Theme.textDim)
+                        HStack {
+                            TextField("@username", text: $instagramUsername)
+                                .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                                .onChange(of: instagramUsername) { _, _ in identityStatus = "" }
+                            Menu("Choose from History") {
+                                ForEach(HistoryUsernameSuggestions.available(history: store.history), id: \.self) { username in
+                                    Button("@\(username)") { instagramUsername = username; isSuggested = false }
+                                }
+                            }
+                        }
+                        DisclosureGroup("Other usernames") {
+                            TextField("Aliases, separated by commas", text: $instagramAliases)
+                                .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                            Text("Useful if this person has used more than one username.")
+                                .font(.ostBody(11)).foregroundStyle(Theme.textDim)
+                        }
+                        Button("Save assignment") {
+                            Task {
+                                do {
+                                    try await store.updateInstagramIdentity(personID: person.id, username: instagramUsername,
+                                        aliases: instagramAliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+                                    identityStatus = "Saved on this device."; isSuggested = false
+                                } catch { identityStatus = error.localizedDescription }
+                            }
+                        }.buttonStyle(.bordered)
+                        if !identityStatus.isEmpty { Text(identityStatus).font(.ostBody(11)).foregroundStyle(Theme.textDim) }
+                    }.padding(12).background(Theme.bgRaised, in: RoundedRectangle(cornerRadius: 8))
                     Text("Submitted OSTs")
                         .font(.ostDisplay(16, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
@@ -214,8 +262,16 @@ private struct PersonProfileView: View {
                         .background(Theme.bgRaised, in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
-                .padding(20)
+            .padding(20)
             }
+            .onAppear {
+                let suggestion = HistoryUsernameSuggestions.suggest(for: person, people: store.people, history: store.history)
+                instagramUsername = person.instagramUsername ?? suggestion ?? ""
+                isSuggested = person.instagramUsername == nil && suggestion != nil
+                instagramAliases = person.instagramAliases.joined(separator: ", ")
+                store.assistantPersonID = person.id
+            }
+            .onDisappear { if store.assistantPersonID == person.id { store.assistantPersonID = nil } }
             .navigationTitle("Profile")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -287,7 +343,7 @@ struct NotesView: View {
                         Image(systemName: showComposer ? "chevron.up" : "chevron.down")
                     }
                     .font(.ostBody(14, weight: .semibold))
-                    .padding(16)
+            .padding(16)
                     .background(Theme.bgRaised, in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
@@ -310,6 +366,7 @@ struct NotesView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .assistantClearance()
         .task(id: catalogQuery) {
             let query = catalogQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard query.count >= 2 else { suggestions = []; return }
@@ -431,7 +488,7 @@ struct NotesView: View {
                         }
                     }
                 }
-                .padding(16)
+            .padding(16)
             }
             .navigationTitle("Search results")
             #if os(iOS)
@@ -702,3 +759,32 @@ private struct NoteCard: View {
         return f.string(from: date)
     }
 }
+
+
+/// Suggestions are deliberately conservative and are never saved without confirmation.
+nonisolated enum HistoryUsernameSuggestions {
+    static func available(history: [HistoryEntry]) -> [String] {
+        let values = history.filter { !$0.isDemo }.compactMap { entry -> String? in
+            guard let sender = entry.sender?.trimmingCharacters(in: .whitespacesAndNewlines), sender.hasPrefix("@") else { return nil }
+            let name = String(sender.dropFirst()).lowercased()
+            guard !name.isEmpty, name.count <= 30, name.range(of: #"^[a-z0-9._]+$"#, options: .regularExpression) != nil else { return nil }
+            return name
+        }
+        return Array(Set(values)).sorted()
+    }
+
+    static func suggest(for person: Person, people: [Person], history: [HistoryEntry]) -> String? {
+        guard person.instagramUsername == nil else { return nil }
+        let name = person.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.count >= 4, name.range(of: #"^[a-z0-9]+$"#, options: .regularExpression) != nil else { return nil }
+        let used = Set(people.filter { $0.id != person.id }.flatMap { [$0.instagramUsername].compactMap { $0 } + $0.instagramAliases }.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "@")) })
+        let matches = available(history: history).filter { username in
+            guard !used.contains(username) else { return false }
+            return username.split { !$0.isLetter && !$0.isNumber }.contains { $0 == name }
+                || username == name
+                || (username.hasPrefix(name) && username.dropFirst(name.count).allSatisfy { $0.isNumber })
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+}
+import SwiftUI

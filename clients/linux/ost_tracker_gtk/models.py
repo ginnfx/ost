@@ -1,14 +1,25 @@
 """DTOs for the Python sidecar (snake_case wire keys)."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass, field, fields
+from typing import Optional, TypeVar
+
+_Model = TypeVar("_Model")
+
+
+def from_wire(cls: type[_Model], data: dict) -> _Model:
+    """Build a DTO from a response, skipping fields this client does not know
+    so that the backend can add to a shape without breaking the screens."""
+    known = {f.name for f in fields(cls)}
+    return cls(**{key: value for key, value in data.items() if key in known})
 
 
 @dataclass
 class Person:
     id: int
     name: str
+    instagram_username: Optional[str] = None
+    instagram_aliases: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -39,6 +50,9 @@ class Note:
     title: str
     note: Optional[str] = None
     created_at: str = ""
+    source: Optional[str] = None
+    artist: Optional[str] = None
+    external_link: Optional[str] = None
 
 
 @dataclass
@@ -137,6 +151,8 @@ class HistoryEntry:
     batch_label: Optional[str] = None
     sender: Optional[str] = None
     created_at: str = ""
+    rank: Optional[int] = None
+    score: Optional[float] = None
 
 
 @dataclass

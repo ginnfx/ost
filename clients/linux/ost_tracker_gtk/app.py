@@ -116,7 +116,24 @@ class OstApp(Gtk.Application):
         self._bar_status.set_text(status)
         if status == "idle":
             self._bar_title.set_text("Nothing playing")
+        self._sync_audio(status, payload.get("stream_url"), payload.get("watch_url"))
         return False  # one-shot idle callback
+
+    def _sync_audio(self, status: str, stream_url: str | None, watch_url: str | None) -> None:
+        """Make the local sink follow the sidecar. ``POST /player/play`` answers
+        "resolving", so the stream URL normally arrives on a later event."""
+        try:
+            if status == "playing" and stream_url:
+                if stream_url == self.playback.stream_url:
+                    self.playback.resume()
+                else:
+                    self.playback.play(stream_url, watch_url)
+            elif status == "paused":
+                self.playback.pause()
+            elif status in ("resolving", "idle", "stopped"):
+                self.playback.stop()
+        except Exception as exc:
+            self._bar_status.set_text(f"audio failed: {exc}")
 
     def _build_bar(self) -> Gtk.Widget:
         self._bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -178,8 +195,7 @@ class OstApp(Gtk.Application):
                 if state.watch_url:
                     self._open_browser(state.watch_url)
                 return
-            if state.stream_url:
-                self.playback.play(state.stream_url, state.watch_url)
+            self._sync_audio(state.status, state.stream_url, state.watch_url)
             try:
                 ost = next(o for o in self.client.get_osts() if o.id == ost_id)
                 self._bar_title.set_text(ost.title)

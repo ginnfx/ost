@@ -23,21 +23,39 @@ RUNTIME_DIR="$CLIENT_DIR/runtime"
 
 mkdir -p "$OUT" "$RUNTIME_DIR"
 
+# Download once, then check the pinned SHA-256 on every run. A file that does
+# not match is deleted so it cannot be picked up later.
+fetch_verified() {  # url destination sha256
+  if [ ! -f "$2" ]; then
+    echo "fetching $(basename "$2")"
+    curl --fail -L -o "$2.part" "$1"
+    mv "$2.part" "$2"
+  fi
+  if ! echo "$3  $2" | sha256sum -c -; then
+    rm -f "$2"
+    echo "checksum mismatch for $2" >&2
+    exit 1
+  fi
+}
+
 # 1) python-build-standalone runtime (same pinned release as macOS packaging).
 TAG="20260623"
 case "$ARCH" in
-  x86_64|amd64) TRIPLET="x86_64-unknown-linux-gnu"; DEB_ARCH="amd64" ;;
-  aarch64|arm64) TRIPLET="aarch64-unknown-linux-gnu"; DEB_ARCH="arm64" ;;
+  x86_64|amd64) TRIPLET="x86_64-unknown-linux-gnu"; DEB_ARCH="amd64"; TOOL_ARCH="x86_64"
+    PBS_SHA256="60295e3e703b48c270e8d8c685195b8d5c2f0b8a596c1a910d7e24a2cc55afdd"
+    APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    TYPE2_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d" ;;
+  aarch64|arm64) TRIPLET="aarch64-unknown-linux-gnu"; DEB_ARCH="arm64"; TOOL_ARCH="aarch64"
+    PBS_SHA256="1de978b7039f345dacdddc3efb0726ce5b957bbbd34161037a4b426aabb18bf5"
+    APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+    TYPE2_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444" ;;
   *) echo "unsupported arch: $ARCH"; exit 1 ;;
 esac
 ASSET="cpython-3.11.15+${TAG}-${TRIPLET}-install_only.tar.gz"
 URL="https://github.com/astral-sh/python-build-standalone/releases/download/${TAG}/${ASSET}"
 ARCHIVE="$RUNTIME_DIR/$ASSET"
 
-if [ ! -f "$ARCHIVE" ]; then
-  echo "fetching $ASSET"
-  curl -L -o "$ARCHIVE" "$URL"
-fi
+fetch_verified "$URL" "$ARCHIVE" "$PBS_SHA256"
 
 rm -rf "$OUT/python-runtime"
 mkdir -p "$OUT/python-runtime"
@@ -46,8 +64,7 @@ tar -xzf "$ARCHIVE" -C "$OUT/python-runtime" --strip-components=1
 # 2) Bundle the backend dependencies plus Linux websocket support. GTK and
 #    PyGObject use the matching system packages.
 "$OUT/python-runtime/bin/python3.11" -m pip install -q --no-warn-script-location \
-  -r "$REPO_ROOT/requirements.txt" \
-  -r "$CLIENT_DIR/requirements.txt"
+  --require-hashes -r "$REPO_ROOT/packaging/requirements.lock"
 
 # 3) Sidecar (backend + domain) next to the runtime.
 rm -rf "$OUT/backend" "$OUT/ost_tracker"
@@ -134,20 +151,20 @@ if [ "$WANT_APPIMAGE" -ne 1 ]; then
 fi
 
 # 5) Optional AppImage wrap: appimagetool (per-arch build) packs the bundle
-#    with a .desktop + icon so the app shows up in launchers too. The tool is
-#    downloaded to the runtime dir and run with --appimage-extract-and-run so
+#    with a .desktop + icon so the app shows up in launchers too. Both the tool
+#    and the runtime it embeds are pinned (the tool would otherwise fetch the
+#    latest runtime itself). It runs with --appimage-extract-and-run so
 #    CI/containers without FUSE still work.
-case "$TRIPLET" in
-  x86_64-unknown-linux-gnu) APPIMAGE_TOOL="appimagetool-x86_64.AppImage" ;;
-  aarch64-unknown-linux-gnu) APPIMAGE_TOOL="appimagetool-aarch64.AppImage" ;;
-esac
-TOOL_PATH="$RUNTIME_DIR/$APPIMAGE_TOOL"
-if [ ! -f "$TOOL_PATH" ]; then
-  TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/${APPIMAGE_TOOL}"
-  echo "fetching $APPIMAGE_TOOL"
-  # --fail so a 404 error page never lands on disk pretending to be the tool
-  curl --fail -L -o "$TOOL_PATH" "$TOOL_URL"
-fi
+APPIMAGETOOL_VERSION="1.9.1"
+TYPE2_VERSION="20251108"
+TOOL_PATH="$RUNTIME_DIR/appimagetool-${APPIMAGETOOL_VERSION}-${TOOL_ARCH}.AppImage"
+TYPE2_PATH="$RUNTIME_DIR/type2-runtime-${TYPE2_VERSION}-${TOOL_ARCH}"
+fetch_verified \
+  "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${TOOL_ARCH}.AppImage" \
+  "$TOOL_PATH" "$APPIMAGETOOL_SHA256"
+fetch_verified \
+  "https://github.com/AppImage/type2-runtime/releases/download/${TYPE2_VERSION}/runtime-${TOOL_ARCH}" \
+  "$TYPE2_PATH" "$TYPE2_SHA256"
 chmod +x "$TOOL_PATH"
 
 APPDIR="$CLIENT_DIR/out/OSTTracker.AppDir"
@@ -189,7 +206,8 @@ EOF
 chmod +x "$APPDIR/AppRun"
 
 APPIMAGE="$CLIENT_DIR/out/OSTTracker-linux-${ARCH}.AppImage"
-"$TOOL_PATH" --appimage-extract-and-run "$APPDIR" "$APPIMAGE"
+ARCH="$TOOL_ARCH" "$TOOL_PATH" --appimage-extract-and-run \
+  --runtime-file "$TYPE2_PATH" "$APPDIR" "$APPIMAGE"
 
 # Inspect the finished image on its native-architecture runner so a broken
 # AppDir cannot be attached to a release unnoticed.

@@ -14,6 +14,15 @@
 !define OUTFILE "OSTTracker-${ARCH}-setup.exe"
 !endif
 
+; The uninstaller deletes only the files listed here, generated from ${OUT}.
+; build.ps1 stages a Python runtime there; /DPYTHON=... overrides it, and plain
+; "python" covers cross-arch builds where the staged one cannot run.
+!ifndef PYTHON
+!define PYTHON "${OUT}\python-runtime\python.exe"
+!endif
+!define UNINSTALL_LIST "${OUT}.uninstall.nsh"
+!system 'call "${PYTHON}" -I -B "${__FILEDIR__}\uninstall_list.py" "${OUT}" "${UNINSTALL_LIST}" || python -I -B "${__FILEDIR__}\uninstall_list.py" "${OUT}" "${UNINSTALL_LIST}"' = 0
+
 Name "OST Tracker"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\OstTracker"
@@ -36,8 +45,11 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  ; The install folder is user-chosen and may hold other things: never remove
+  ; it recursively.
+  !include "${UNINSTALL_LIST}"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR"
+  RMDir "$INSTDIR"
   Delete "$DESKTOP\OST Tracker.lnk"
   Delete "$SMPROGRAMS\OST Tracker.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OstTracker"

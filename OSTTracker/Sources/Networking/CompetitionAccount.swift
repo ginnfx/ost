@@ -148,7 +148,6 @@ private final class CompetitionPresentationAnchor: NSObject, ASWebAuthentication
 final class CompetitionAccount {
     static let shared = CompetitionAccount()
     private static let cacheKey = "ost.competition.offline-state"
-    private static let pendingRatingsKey = "ost.competition.pending-ratings"
 
     var serverURL = UserDefaults.standard.string(forKey: "ost.competition.server") ?? "" {
         didSet { UserDefaults.standard.set(serverURL, forKey: "ost.competition.server") }
@@ -178,18 +177,18 @@ final class CompetitionAccount {
         do {
             let base = try validatedBaseURL()
             var components = URLComponents(url: base.appending(path: "/login"), resolvingAgainstBaseURL: false)!
-            components.queryItems = [URLQueryItem(name: "native", value: "1")]
+            let attempt = NativeSignIn()
+            components.queryItems = attempt.loginQuery
             guard let url = components.url else { throw CompetitionAccountError.invalidServer }
             let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: "osttracker") { [weak self] callback, error in
                 Task { @MainActor in
                     guard let self else { return }
                     if error != nil { self.message = CompetitionAccountError.signInCancelled.localizedDescription; return }
-                    guard let callback, callback.host == "competition",
-                          let code = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "code" })?.value else {
+                    guard let callback, let code = attempt.code(from: callback) else {
                         self.message = CompetitionAccountError.invalidCallback.localizedDescription
                         return
                     }
-                    await self.exchange(code: code)
+                    await self.exchange(code: code, attempt: attempt)
                 }
             }
             auth.presentationContextProvider = presentationAnchor
@@ -215,11 +214,14 @@ final class CompetitionAccount {
         isHost = false
         isOffline = false
         pendingRatingCount = 0
+        let unsent = pendingRatings.count
+        // The queue stays on disk under this account and is restored at sign-in.
         pendingRatings = []
         UserDefaults.standard.removeObject(forKey: Self.cacheKey)
-        UserDefaults.standard.removeObject(forKey: Self.pendingRatingsKey)
         try? FileManager.default.removeItem(at: audioCacheDirectory())
-        message = "Signed out of competition. OSTTracker cloud sync is unchanged."
+        message = unsent == 0
+            ? "Signed out of competition. OSTTracker cloud sync is unchanged."
+            : "Signed out. \(unsent) unsent rating(s) are kept on this Mac and will be sent when you sign in to this account again."
     }
 
     func refresh() async {
@@ -423,15 +425,18 @@ final class CompetitionAccount {
             isOffline = true
             message = "Offline. Showing cached competition data from the last successful sync."
         }
-        if let data = defaults.data(forKey: Self.pendingRatingsKey),
-           let queue = try? JSONDecoder().decode(CachedPendingQueue.self, from: data),
-           queue.userId == userId {
-            pendingRatings = queue.items
-            pendingRatingCount = pendingRatings.count
-            for pending in pendingRatings {
-                if let index = entries.firstIndex(where: { $0.id == pending.write.listeningId }) {
-                    entries[index].rating = pending.write.score
-                }
+        restorePendingQueue()
+    }
+
+    private func restorePendingQueue() {
+        guard let userId = nativeSession?.userId else { return }
+        let queue = PendingQueueStore(defaults: .standard).load(userID: userId)
+            .flatMap { try? JSONDecoder().decode(CachedPendingQueue.self, from: $0) }
+        pendingRatings = queue?.userId == userId ? queue?.items ?? [] : []
+        pendingRatingCount = pendingRatings.count
+        for pending in pendingRatings {
+            if let index = entries.firstIndex(where: { $0.id == pending.write.listeningId }) {
+                entries[index].rating = pending.write.score
             }
         }
     }
@@ -458,7 +463,7 @@ final class CompetitionAccount {
         guard let userId = nativeSession?.userId else { return }
         let queue = CachedPendingQueue(userId: userId, items: pendingRatings)
         if let data = try? JSONEncoder().encode(queue) {
-            UserDefaults.standard.set(data, forKey: Self.pendingRatingsKey)
+            PendingQueueStore(defaults: .standard).save(data, userID: userId)
         }
     }
 
@@ -533,7 +538,10 @@ final class CompetitionAccount {
                                         meanScore: Double($0.meanScore) ?? 0)
             }
             try await AppStore.shared.importCompetitionHistory(sourceId: membership.id, name: membership.name, entries: entries)
-            if isHost {
+            if isHost, try CompetitionArchiveFiles.originals(in: archiveDirectory).isEmpty {
+                // Never ask the server to delete videos this Mac does not hold.
+                message = "Archive saved and imported. The server listed no original videos, so nothing was removed from cloud storage."
+            } else if isHost {
                 let manifest = try Data(contentsOf: archiveDirectory.appending(path: "manifest.json"))
                 let digest = SHA256.hash(data: manifest).map { String(format: "%02x", $0) }.joined()
                 let payload = try JSONSerialization.data(withJSONObject: ["confirmation": "ARCHIVE VERIFIED", "digest": digest])
@@ -542,6 +550,9 @@ final class CompetitionAccount {
             } else {
                 message = "Archive saved on this Mac and imported into OSTTracker history."
             }
+        } catch CompetitionAccountError.staleRating {
+            // HTTP 409 from the removal step, not a rating conflict.
+            message = "The archive is saved on this Mac, but the server couldn't remove the original videos. Try again."
         } catch { message = "Archive was kept locally where possible. \(error.localizedDescription)" }
     }
 
@@ -576,13 +587,19 @@ final class CompetitionAccount {
         return "\(hex.prefix(8))-\(hex.dropFirst(8).prefix(4))-\(hex.dropFirst(12).prefix(4))-\(hex.dropFirst(16).prefix(4))-\(hex.dropFirst(20))"
     }
 
-    private func exchange(code: String) async {
+    private func exchange(code: String, attempt: NativeSignIn) async {
         do {
-            let payload = try JSONSerialization.data(withJSONObject: ["code": code])
-            let response: NativeExchange = try await sendUnauthenticated("POST", "/api/auth/native/exchange", body: payload)
+            let response: NativeExchange = try await attempt.exchange(code: code) { body in
+                try await self.sendUnauthenticated("POST", "/api/auth/native/exchange",
+                                                   body: try JSONSerialization.data(withJSONObject: body))
+            } status: { error in
+                if case .requestFailed(let status) = error as? CompetitionAccountError { return status }
+                return nil
+            }
             nativeSession = NativeSession(accessToken: response.accessToken, refreshToken: response.refreshToken,
                                           expiresAt: response.expiresAt, userId: response.userId)
             CompetitionKeychain.save(nativeSession!)
+            restorePendingQueue()
             await refresh()
         } catch { message = error.localizedDescription }
     }
@@ -617,16 +634,16 @@ final class CompetitionAccount {
             entries[index].audioFilename = filename
             entries[index].audioUrl = nil
         }
-        var originalFiles: [String] = []
-        for (index, urlString) in archive.originals.enumerated() {
+        for urlString in archive.originals {
             guard let url = URL(string: urlString) else { throw CompetitionAccountError.archiveUnavailable }
+            let destination = root.appending(path: CompetitionArchiveFiles.originalFilename(for: url))
+            // Moved into place only once fully downloaded, so a retry can skip it.
+            if FileManager.default.fileExists(atPath: destination.path) { continue }
             let (temporary, response) = try await URLSession.shared.download(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CompetitionAccountError.archiveUnavailable }
-            let suffix = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path.split(separator: "/").last.map { URL(fileURLWithPath: String($0)).pathExtension } ?? "bin"
-            let filename = String(format: "original-%03d.%@", index + 1, suffix.isEmpty ? "bin" : suffix)
-            try FileManager.default.moveItem(at: temporary, to: root.appending(path: filename))
-            originalFiles.append(filename)
+            try FileManager.default.moveItem(at: temporary, to: destination)
         }
+        let originalFiles = try CompetitionArchiveFiles.originals(in: root)
         let manifest = CompetitionArchiveManifest(competitionId: archive.competitionId, name: name, archivedAt: Date(), entries: entries, originalFiles: originalFiles)
         let data = try JSONEncoder().encode(manifest)
         try data.write(to: root.appending(path: "manifest.json"), options: .atomic)

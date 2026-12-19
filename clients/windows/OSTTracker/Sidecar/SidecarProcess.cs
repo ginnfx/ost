@@ -134,39 +134,62 @@ public sealed class SidecarProcess : IDisposable
         // Drain stderr so a full pipe can't wedge the sidecar.
         _ = Task.Run(() => _process.StandardError.ReadToEndAsync(ct));
 
-        // Read stdout until the handshake line.
-        var buffer = new StringBuilder();
-        var deadline = DateTime.UtcNow.AddSeconds(20);
-        while (DateTime.UtcNow < deadline)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            int n = await _process.StandardOutput.BaseStream.ReadAsync(bufferBytes.AsMemory(0, 4096), ct);
-            if (n == 0)
-            {
-                if (_process.HasExited)
-                    throw new InvalidOperationException($"sidecar exited before handshake (code {_process.ExitCode})");
-                continue;
-            }
-            buffer.Append(Encoding.UTF8.GetString(bufferBytes, 0, n));
-            int newline = buffer.ToString().IndexOf('\n');
-            if (newline >= 0)
-            {
-                string line = buffer.ToString(0, newline).Trim();
-                buffer.Remove(0, newline + 1);
-                if (line.StartsWith("OSTTRACKER_READY"))
-                {
-                    var shake = ParseHandshake(line);
-                    Port = shake.Port;
-                    _token = shake.Token;
-                    _ = Task.Run(() => DrainStdoutAsync());
-                    return shake;
-                }
-            }
+            string line = await ReadHandshakeLineAsync(_process.StandardOutput.BaseStream, HandshakeTimeout, ct);
+            var shake = ParseHandshake(line);
+            Port = shake.Port;
+            _token = shake.Token;
+            _ = Task.Run(() => DrainStdoutAsync());
+            return shake;
         }
-        throw new TimeoutException("sidecar handshake timed out");
+        catch (EndOfStreamException)
+        {
+            string code = _process.WaitForExit(2000) ? _process.ExitCode.ToString() : "still running";
+            Shutdown();
+            throw new InvalidOperationException($"sidecar exited before handshake (code {code})");
+        }
+        catch
+        {
+            Shutdown();   // never leave a half-started sidecar behind
+            throw;
+        }
     }
 
-    private readonly byte[] bufferBytes = new byte[4096];
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>First OSTTRACKER_READY line on <paramref name="stdout"/>. Each
+    /// read is raced against the deadline, because a blocked pipe read cannot
+    /// be cancelled on Windows.</summary>
+    public static async Task<string> ReadHandshakeLineAsync(Stream stdout, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var pending = new StringBuilder();
+        var chunk = new byte[4096];
+        var expired = Task.Delay(timeout, ct);
+        while (true)
+        {
+            var read = Task.Run(() => stdout.Read(chunk, 0, chunk.Length));
+            if (await Task.WhenAny(read, expired) != read)
+            {
+                ct.ThrowIfCancellationRequested();
+                throw new TimeoutException("sidecar handshake timed out");
+            }
+            int count = await read;
+            if (count == 0) throw new EndOfStreamException("sidecar closed stdout");
+            pending.Append(Encoding.UTF8.GetString(chunk, 0, count));
+
+            // One read may carry several lines: check every complete one.
+            string text = pending.ToString();
+            int start = 0;
+            for (int newline = text.IndexOf('\n'); newline >= 0; newline = text.IndexOf('\n', start))
+            {
+                string line = text[start..newline].Trim();
+                if (line.StartsWith("OSTTRACKER_READY", StringComparison.Ordinal)) return line;
+                start = newline + 1;
+            }
+            pending.Remove(0, start);
+        }
+    }
 
     private async Task DrainStdoutAsync()
     {

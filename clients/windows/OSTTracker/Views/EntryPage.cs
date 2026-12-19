@@ -103,10 +103,19 @@ public sealed class EntryPage : Page
         int idx = _person.SelectedIndex;
         if (idx < 0) return;
         int ostId = (int)box.Tag;
-        if (!_saving.Add(ostId)) return;   // already in flight from the other event
         double? score = null;
-        if (!string.IsNullOrWhiteSpace(box.Text) && double.TryParse(box.Text, out double parsed))
+        if (!string.IsNullOrWhiteSpace(box.Text))
+        {
+            // Never treat a typo as "clear": that would delete the saved score.
+            if (!double.TryParse(box.Text, out double parsed))
+            {
+                _status.Text = $"\"{box.Text}\" is not a number.";
+                return;
+            }
             score = parsed;
+        }
+        else if (!_ratings.ContainsKey(ostId)) return;   // blank box, nothing to clear
+        if (!_saving.Add(ostId)) return;   // already in flight from the other event
         try
         {
             await AppServices.Client!.PutRating(ostId, _people[idx].Id, score);

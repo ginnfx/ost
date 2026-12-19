@@ -27,18 +27,22 @@ export async function POST(request: Request) {
   if (!parsed.success) return unavailable();
   try {
     const digest = sha256(parsed.data.code);
-    const userId = await withAppRole(async (db) => {
-      const limit = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["recovery", sha256(clientAddress(request)), 6, 3600],
-      );
-      if (!limit.rows[0]?.allowed) throw new SafeDatabaseError("RATE_LIMITED");
-      const result = await db.query<{ prepare_host_recovery: string }>(
-        "select private.prepare_host_recovery($1)",
-        [digest],
-      );
-      return result.rows[0]?.prepare_host_recovery;
-    });
+    const userId = await withAppRole(
+      async (db) => {
+        const result = await db.query<{ prepare_host_recovery: string }>(
+          "select private.prepare_host_recovery($1)",
+          [digest],
+        );
+        return result.rows[0]?.prepare_host_recovery;
+      },
+      undefined,
+      {
+        action: "recovery",
+        subject: sha256(clientAddress(request)),
+        limit: 6,
+        windowSeconds: 3600,
+      },
+    );
     if (!userId) return unavailable();
     const { rpID, rpName } = webAuthnConfig();
     const options = await generateRegistrationOptions({

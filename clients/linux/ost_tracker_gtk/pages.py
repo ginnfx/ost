@@ -81,10 +81,11 @@ class RosterPage(Page):
         self._entries: list = []
         self._revealed = True
         self._people: list = []
+        self._filter_names: list[str] = []
         self._search = self._entry("Search")
         self._search.connect("changed", lambda *_: self.refresh())
         self._filter = Gtk.DropDown()
-        self._filter.connect("notify::selected", lambda *_: self.refresh())
+        self._filter.connect("notify::selected", lambda *_: self._render())
         self.append(self._hbox(self._search, self._filter))
         self._list = self._list()
         self.append(self._scroll(self._list))
@@ -96,8 +97,11 @@ class RosterPage(Page):
             self._entries = self.app.client.get_leaderboard()
             self._revealed = self.app.client.get_reveal()
             self._people = self.app.client.get_people()
-            self._filter.set_model(Gtk.StringList.new(
-                ["All submitters"] + [p.name for p in self._people]))
+            names = ["All submitters"] + [p.name for p in self._people]
+            # A new model resets the selection, so only swap it when names change.
+            if names != self._filter_names:
+                self._filter_names = names
+                self._filter.set_model(Gtk.StringList.new(names))
             self._render()
         except Exception as exc:
             self.status.set_text(str(exc))
@@ -282,6 +286,15 @@ class EntryPage(Page):
             self.status.set_text(str(exc))
 
 
+def _stats_line(entry) -> str:
+    def shown(value, spec: str = "") -> str:
+        return "—" if value is None else format(value, spec)
+
+    return (f"{entry.ost.title:<40} n={entry.rating_count:2}  avg {shown(entry.average):>6}"
+            f"  min {shown(entry.minimum):>4}  max {shown(entry.maximum):>4}"
+            f"  σ {shown(entry.stddev, '.2f')}")
+
+
 class StatsPage(Page):
     def __init__(self, app) -> None:
         super().__init__("Stats")
@@ -293,13 +306,7 @@ class StatsPage(Page):
     def refresh(self) -> None:
         try:
             entries = self.app.client.get_leaderboard()
-            self._fill_list(self._list, [
-                f"{r.ost.title:<40} n={r.rating_count:2}  avg {r.average if r.average is not None else '—':>6}"
-                f"  min {r.minimum if r.minimum is not None else '—':>4}"
-                f"  max {r.maximum if r.maximum is not None else '—':>4}"
-                f"  σ {r.stddev if r.stddev is not None else '—':.2f}" if r.stddev is not None
-                else f"{r.ost.title:<40} n={r.rating_count:2}  avg {r.average if r.average is not None else '—':>6}"
-            ])
+            self._fill_list(self._list, [_stats_line(r) for r in entries])
         except Exception as exc:
             self.status.set_text(str(exc))
 
@@ -580,7 +587,7 @@ class AddOstPage(Page):
     def refresh(self) -> None:
         try:
             self._people = self.app.client.get_people()
-            self._history = self.app.client.history_matches()
+            self._history = self.app.client.get_history()
         except Exception as exc:
             self.status.set_text(str(exc))
             return

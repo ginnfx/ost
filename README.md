@@ -28,3 +28,50 @@ For iPhone, run `cd OSTTracker && xcodegen generate`, open `OSTTracker.xcodeproj
 See [CONTRIBUTING.md][1] for the test and build commands.
 
 [1]: CONTRIBUTING.md
+
+## Local OST assistant
+
+The macOS assistant defaults to **Qwen 3.5 9B with 4-bit MLX weights**, running
+in a bundled native MLX Swift helper. Download the pinned checkpoint once:
+
+```sh
+python3 scripts/download-assistant-model.py
+```
+
+The resumable installer verifies weight SHA-256 hashes and writes a manifest to
+`~/Library/Application Support/OSTTracker/Models/Qwen3.5-9B-4bit`. Weights are
+about 6 GB on disk and are not committed or bundled into the application.
+Settings → AI assistant lets you change the model folder, release idle model
+memory, or select Apple Foundation Models or a configured Ollama server.
+The helper isolates model memory failures from the main app. Native 9B inference is Mac-only; iPhone supports Apple or Ollama.
+
+All providers share read-only tools for the full roster (including unrated
+entries), every stored individual vote, batches and pins, notes, History,
+retired-round rating archives, Stats, and elimination. Queries are paginated;
+exact statistics reuse the Stats screen's calculations. Historical row IDs and
+archived OST IDs are distinct. A History-only import cannot supply votes that
+were never preserved; deleted historical names may also be unavailable.
+Answers expose retrieved current OST and History records as clickable cards.
+Chat remains in memory across tabs until New chat or application exit.
+Disabling notes or history resets the conversation before another request.
+
+The native backend uses upstream compiled Qwen decoding, text-only loading,
+bounded prefill batches, quantized attention caches, warm prompt reuse, streamed
+UI updates, and idle unloading. It reports throughput and memory after a reply.
+An 8 GB Mac has limited headroom for this model; benchmark with the apps you
+normally keep open. No system-wide memory settings are changed.
+
+For a repeatable Release-mode benchmark with synthetic OST records and real
+tool round-trips:
+
+```sh
+xcodegen generate --spec OSTTracker/project.yml
+xcodebuild -project OSTTracker/OSTTracker.xcodeproj -scheme OSTAssistantBench \
+  -configuration Release -derivedDataPath OSTTracker/build build
+OSTTracker/build/Build/Products/Release/OSTAssistantBench
+```
+
+The benchmark compares cold/repeated baseline queries with cold/warm tuned
+queries and emits JSON containing latency, throughput, memory, cache reuse,
+tool-call counts, and the final evidence-based answers.
+

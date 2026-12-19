@@ -30,7 +30,13 @@ public sealed class PlaybackService
         Stop();
         try
         {
-            _player = new MediaPlayer();
+            var player = new MediaPlayer();
+            // An unplayable stream fails later, off the UI thread, not by throwing.
+            player.MediaFailed += (_, _) =>
+            {
+                if (ReferenceEquals(_player, player)) PlaybackError?.Invoke(watchUrl ?? streamUrl);
+            };
+            _player = player;
             _player.Source = MediaSource.CreateFromUri(new Uri(streamUrl));
             _currentUri = streamUrl;
             _player.Play();

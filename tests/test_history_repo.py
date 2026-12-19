@@ -196,9 +196,48 @@ def test_seed_history_from_batches_recovers_all_seed_rows(fresh_db):
 
     added = migrations.seed_history_from_batches()
     assert added == len(SEED_ENTRIES)
-    # 11 different games all titled "Main Theme" must all survive the seed —
+    # 13 different games all titled "Main Theme" must all survive the seed —
     # a title-only dedup key would collapse them to 1.
-    assert len(history_repo.find_matches("Main Theme")) == 11
+    assert len(history_repo.find_matches("Main Theme")) == 13
+
+
+def test_seed_published_history_does_not_restore_deleted_rows(fresh_db):
+    migrations.seed_history_from_batches()
+    [entry, *_] = history_repo.find_matches("Main Theme")
+    history_repo.delete_entry(entry.id)
+    remaining = history_repo.count_history()
+
+    migrations.seed_published_history()
+
+    assert history_repo.count_history() == remaining
+
+
+def test_seed_published_history_skips_a_renamed_series(fresh_db):
+    from ost_tracker.db.history_seed_data import SEED_ENTRIES
+    from ost_tracker.db.connection import get_db
+
+    migrations.seed_history_from_batches()
+    original = SEED_ENTRIES[0]["batch_label"]
+    get_db().execute("UPDATE ost_history SET batch_label = ? WHERE batch_label = ?", ("My Batch One", original))
+    before = history_repo.count_history()
+
+    migrations.seed_published_history()
+
+    assert history_repo.count_history() == before
+
+
+def test_seed_published_history_skips_tracks_already_recorded_elsewhere(fresh_db):
+    from ost_tracker.db.history_seed_data import SEED_ENTRIES
+
+    label = SEED_ENTRIES[-1]["batch_label"]
+    series = [e for e in SEED_ENTRIES if e["batch_label"] == label]
+    first = series[0]
+    history_repo.add_entry(title=first["title"], source=first["source"], batch_label="Current Ranking")
+
+    migrations.seed_published_history()
+
+    assert len(history_repo.find_matches(first["title"], first["source"])) == 1
+    assert sum(e.batch_label == label for e in history_repo.list_history()) == len(series) - 1
 
 
 def test_backfill_history_from_current_osts(fresh_db):
@@ -226,3 +265,17 @@ def test_run_pending_seeds_and_backfills_history_once(fresh_db):
 
     migrations.run_pending()  # flags already set -> no-op
     assert history_repo.count_history() == count_after_first
+
+
+def test_published_history_migration_is_idempotent(fresh_db):
+    from ost_tracker.db.history_seed_data import SEED_ENTRIES
+
+    migrations.seed_history_from_batches()
+    migrations.seed_published_history()
+    migrations.seed_published_history()
+    entries = history_repo.list_history()
+    assert len(entries) == len(SEED_ENTRIES) == 247
+    assert sum(e.score is not None and e.rank is not None for e in entries) == 247
+    winner = next(e for e in entries if e.title == "Hero-Flow")
+    assert (winner.rank, winner.score) == (1, 9.03)
+    assert not any(e.rank in (10, 35) for e in entries if e.batch_label.startswith("Batch 1:") and e.title == "Image Missing")

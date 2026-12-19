@@ -27,22 +27,26 @@ export async function POST(request: Request) {
   if (!parsed.success) return unavailable();
   try {
     const digest = sha256(parsed.data.token);
-    const userId = await withAppRole(async (db) => {
-      const rate = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["login", sha256(clientAddress(request)), 12, 900],
-      );
-      if (!rate.rows[0]?.allowed) throw new SafeDatabaseError("RATE_LIMITED");
-      const { rows } = await db.query<{
-        user_id: string;
-        expires_at: string;
-        redeemed_at: string | null;
-      }>("select * from private.lookup_host_bootstrap($1)", [digest]);
-      const row = rows[0];
-      if (!row || row.redeemed_at || Date.parse(row.expires_at) <= Date.now())
-        throw new SafeDatabaseError("RESOURCE_UNAVAILABLE");
-      return row.user_id;
-    });
+    const userId = await withAppRole(
+      async (db) => {
+        const { rows } = await db.query<{
+          user_id: string;
+          expires_at: string;
+          redeemed_at: string | null;
+        }>("select * from private.lookup_host_bootstrap($1)", [digest]);
+        const row = rows[0];
+        if (!row || row.redeemed_at || Date.parse(row.expires_at) <= Date.now())
+          throw new SafeDatabaseError("RESOURCE_UNAVAILABLE");
+        return row.user_id;
+      },
+      undefined,
+      {
+        action: "login",
+        subject: sha256(clientAddress(request)),
+        limit: 12,
+        windowSeconds: 900,
+      },
+    );
     const { rpID, rpName } = webAuthnConfig();
     const options = await generateRegistrationOptions({
       rpName,

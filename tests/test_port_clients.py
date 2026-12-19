@@ -4,8 +4,13 @@ CI (and the Windows/Mac devs) can run it with plain pytest."""
 
 from __future__ import annotations
 
+import importlib
 import sys
+import threading
+import time
+import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -172,3 +177,286 @@ def test_player_controls_and_error_detail():
         raise AssertionError("expected ApiError")
     except gclient.ApiError as exc:
         assert exc.status == 404 and exc.detail == "nope"
+
+
+# --- GTK modules under a stubbed toolkit ----------------------------------------
+
+_GTK_MODULES = ("app", "attract", "covers", "detail", "pages", "particle",
+                "playback", "theme", "visualizer")
+
+
+class _WidgetMeta(type):
+    def __getattr__(cls, name):
+        return MagicMock()
+
+
+class _Widget(metaclass=_WidgetMeta):
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __getattr__(self, name):
+        return MagicMock()
+
+
+class _Namespace:
+    """Capitalised names are subclassable widget classes, the rest are mocks."""
+
+    def __init__(self):
+        self._cache = {}
+
+    def __getattr__(self, name):
+        if name not in self._cache:
+            self._cache[name] = (_WidgetMeta(name, (_Widget,), {})
+                                 if name[:1].isupper() else MagicMock())
+        return self._cache[name]
+
+
+@pytest.fixture()
+def gtk(monkeypatch):
+    """Import ost_tracker_gtk modules without PyGObject; ``Gst`` is one mock."""
+    repository = types.ModuleType("gi.repository")
+    for name in ("Gtk", "GLib", "GdkPixbuf", "Gdk", "Graphene"):
+        setattr(repository, name, _Namespace())
+    repository.Gst = MagicMock()
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda *args: None
+    fake_gi.repository = repository
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    package = importlib.import_module("ost_tracker_gtk")
+
+    def forget():
+        for name in _GTK_MODULES:
+            sys.modules.pop(f"ost_tracker_gtk.{name}", None)
+            package.__dict__.pop(name, None)
+
+    forget()
+    yield types.SimpleNamespace(
+        load=lambda name: importlib.import_module(f"ost_tracker_gtk.{name}"),
+        Gst=repository.Gst)
+    forget()
+
+
+# --- contract against the real backend (P7) -------------------------------------
+
+
+@pytest.fixture()
+def live_client(fresh_db):
+    """The Linux client wired to the real FastAPI app over an in-process transport."""
+    from fastapi.testclient import TestClient
+
+    from backend import api
+    from ost_tracker.db import history_repo, migrations, notes_repo, ost_repo, people_repo, rating_repo
+
+    migrations.run_pending()
+    person = people_repo.add_person("Ana")
+    ost = ost_repo.add_ost("Song", submitter_id=person.id)
+    rating_repo.upsert_rating(ost, person.id, 8.0)
+    notes_repo.add_note("Idea", "later", "Album", "Band", "http://example.invalid")
+    history_repo.import_competition_history(
+        "round-1", "Round 1", [{"title": "Old Song", "source": "Old", "rank": 1, "mean_score": 9.0}])
+    transport = TestClient(api.app)._transport
+    client = gclient.Client(1, api.TOKEN, transport=transport)
+    yield client
+    client.close()
+
+
+def test_client_reads_current_backend_shapes(live_client):
+    assert live_client.get_people()[0].instagram_aliases == []
+    assert live_client.get_notes()[0].artist == "Band"
+    imported = next(h for h in live_client.get_history() if h.title == "Old Song")
+    assert imported.batch_label == "Round 1"
+    for board in (live_client.get_elimination(), live_client.put_threshold(4)):
+        assert board.slices[0].label
+        assert board.slices[0].tallies[0].name == "Ana"
+        assert all(s.name for s in board.survivors)
+
+
+def test_client_ignores_wire_fields_it_does_not_know():
+    def handler(request):
+        return httpx.Response(200, json=[{"id": 1, "name": "A", "added_later": True}])
+
+    assert make_client(handler).get_people()[0].name == "A"
+
+
+@pytest.mark.parametrize("page", ["PeoplePage", "StatsPage", "BatchesPage", "SlicesPage",
+                                  "RevealPage", "HistoryPage", "NotesPage", "SettingsPage"])
+def test_linux_page_refresh_succeeds(gtk, live_client, page):
+    screen = MagicMock()
+    screen.app.client = live_client
+    screen.app.port = 1
+
+    getattr(gtk.load("pages"), page).refresh(screen)
+
+    if page == "SettingsPage":
+        assert "Sidecar port" in screen._info.set_text.call_args.args[0]
+        return
+    screen._fill_list.assert_called_once()  # skipped when refresh hits its except branch
+    if page == "StatsPage":
+        assert "Song" in screen._fill_list.call_args.args[1][0]
+
+
+def test_add_ost_page_loads_history_for_the_duplicate_hint(gtk, live_client):
+    screen = MagicMock()
+    screen.app.client = live_client
+
+    gtk.load("pages").AddOstPage.refresh(screen)
+
+    assert "Old Song" in [h.title for h in screen._history]
+
+
+def test_roster_reload_keeps_the_submitter_filter_model(gtk, live_client):
+    screen = MagicMock()
+    screen.app.client = live_client
+    screen._filter_names = []
+    roster = gtk.load("pages").RosterPage
+
+    roster.refresh(screen)
+    roster.refresh(screen)
+
+    assert screen._filter.set_model.call_count == 1
+
+
+# --- playback follows the sidecar state (P8) ------------------------------------
+
+
+def _playback_app(gtk):
+    app_module = gtk.load("app")
+    app = app_module.OstApp.__new__(app_module.OstApp)
+    app.playback = app_module.Playback()
+    app.playing = False
+    app._bar_play, app._bar_status, app._bar_title = MagicMock(), MagicMock(), MagicMock()
+    playbin = MagicMock()
+    gtk.Gst.ElementFactory.make.side_effect = lambda kind: playbin if kind == "playbin" else None
+    return app, playbin
+
+
+def _state(status, url=None):
+    return {"status": status, "ost_id": 1, "stream_url": url, "watch_url": None, "position": 0}
+
+
+def test_playing_event_starts_the_stream_once(gtk):
+    app, playbin = _playback_app(gtk)
+
+    app._apply_playback_state(_state("playing", "http://127.0.0.1:1/a"))
+    app._apply_playback_state(_state("playing", "http://127.0.0.1:1/a"))  # seek echo
+
+    uri_calls = [c for c in playbin.set_property.call_args_list if c.args[0] == "uri"]
+    assert [c.args[1] for c in uri_calls] == ["http://127.0.0.1:1/a"]
+
+
+def test_pause_and_new_resolution_reach_the_local_sink(gtk):
+    app, playbin = _playback_app(gtk)
+    app._apply_playback_state(_state("playing", "u"))
+
+    app._apply_playback_state(_state("paused", "u"))
+    playbin.set_state.assert_called_with(gtk.Gst.State.PAUSED)
+    app._apply_playback_state(_state("resolving"))
+    playbin.set_state.assert_called_with(gtk.Gst.State.NULL)
+    assert app.playback.stream_url is None
+
+
+def test_browser_fallback_skips_paused_and_replaced_streams(gtk, monkeypatch):
+    module = gtk.load("playback")
+    opened = []
+    monkeypatch.setattr(module.webbrowser, "open", opened.append)
+    player = module.Playback()
+    gtk.Gst.ElementFactory.make.side_effect = lambda kind: MagicMock() if kind == "playbin" else None
+
+    player.play("a", "watch-a")
+    first = player._bin
+    player.pause()
+    player._fallback("watch-a", first)
+    player.play("b", "watch-b")
+    player._fallback("watch-a", first)
+    assert opened == []
+
+    player._fallback("watch-b", player._bin)
+    assert opened == ["watch-b"]
+
+
+# --- sidecar pipes and handshake (P9) -------------------------------------------
+
+
+def _fake_sidecar(tmp_path, body):
+    from ost_tracker_gtk.sidecar import Sidecar, SidecarConfig
+
+    script = tmp_path / "fake_sidecar.py"
+    script.write_text("import os, sys, time\n" + body)
+    return Sidecar(SidecarConfig(sys.executable, str(script), str(tmp_path)))
+
+
+def test_sidecar_output_is_drained_after_the_handshake(tmp_path):
+    done = tmp_path / "done"
+    sidecar = _fake_sidecar(tmp_path, (
+        "print('OSTTRACKER_READY port=5 token=t', flush=True)\n"
+        "for _ in range(512):\n"
+        "    sys.stdout.write('o' * 1024 + '\\n'); sys.stderr.write('e' * 1024 + '\\n')\n"
+        "sys.stdout.flush(); sys.stderr.flush()\n"
+        f"open({str(done)!r}, 'w').close()\n"
+        "time.sleep(30)\n"))
+    try:
+        assert sidecar.start(timeout=10) == (5, "t")
+        deadline = time.monotonic() + 5
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert done.exists(), "sidecar blocked on a full pipe"
+    finally:
+        sidecar.stop()
+
+
+def test_silent_sidecar_times_out_and_is_killed(tmp_path):
+    sidecar = _fake_sidecar(tmp_path, "time.sleep(30)\n")
+    outcome = []
+
+    def start():
+        try:
+            sidecar.start(timeout=1)
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=start, daemon=True)
+    thread.start()
+    thread.join(8)
+    hung = thread.is_alive()
+    process = sidecar._proc
+    sidecar.stop()
+    assert not hung and isinstance(outcome[0], TimeoutError)
+    assert process is None or process.poll() is not None
+
+
+def test_sidecar_that_exits_early_reports_it(tmp_path):
+    sidecar = _fake_sidecar(tmp_path, "sys.exit(3)\n")
+    with pytest.raises(RuntimeError, match="code 3"):
+        sidecar.start(timeout=10)
+
+
+# --- Windows uninstaller (X5) ---------------------------------------------------
+
+
+def test_uninstall_list_removes_only_shipped_files(tmp_path):
+    sys.path.insert(0, str(ROOT / "clients" / "windows" / "packaging"))
+    from uninstall_list import uninstall_script
+
+    app = tmp_path / "app"
+    (app / "backend").mkdir(parents=True)
+    (app / "backend" / "api.py").write_text("")
+    (app / "OSTTracker.exe").write_text("")
+    (app / "cost$.dll").write_text("")
+
+    lines = uninstall_script(app).splitlines()
+
+    assert 'Delete "$INSTDIR\\backend\\api.py"' in lines
+    assert 'Delete "$INSTDIR\\cost$$.dll"' in lines
+    assert lines.index('RMDir /r "$INSTDIR\\backend\\__pycache__"') < lines.index('RMDir "$INSTDIR\\backend"')
+    assert [l for l in lines if l.startswith("RMDir /r") and "__pycache__" not in l] == []
+    installer = (ROOT / "clients" / "windows" / "packaging" / "installer.nsi").read_text()
+    assert 'RMDir /r "$INSTDIR"' not in installer
+
+
+def test_uninstall_list_refuses_an_empty_build(tmp_path):
+    sys.path.insert(0, str(ROOT / "clients" / "windows" / "packaging"))
+    from uninstall_list import uninstall_script
+
+    with pytest.raises(ValueError):
+        uninstall_script(tmp_path)

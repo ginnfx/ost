@@ -5,6 +5,10 @@
 
 import Testing
 @testable import OSTTracker
+#if os(macOS)
+import AVFoundation
+import AppKit
+#endif
 
 // MARK: - Fixtures
 
@@ -240,3 +244,68 @@ struct AddOstRulesHistoryConflictTests {
         #expect(result == nil)
     }
 }
+
+#if os(macOS)
+@Suite("Video conversion")
+struct VideoConversionTests {
+    @Test("keeps audio and replaces source frames with a labeled black slate")
+    @MainActor
+    func preservesAudioAndCreatesSlate() async throws {
+        guard let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "ost-video-conversion-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let input = folder.appending(path: "fixture.mov")
+        let output = folder.appending(path: "converted.mp4")
+
+        let fixture = Process()
+        fixture.executableURL = URL(fileURLWithPath: ffmpegPath)
+        fixture.arguments = [
+            "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=640x360:r=24:d=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input.path,
+        ]
+        try fixture.run()
+        fixture.waitUntilExit()
+        // Some ffmpeg installations lack libx264. The essential AVFoundation
+        // behavior is still tested whenever a compatible fixture can be made.
+        guard fixture.terminationStatus == 0 else {
+            Issue.record("Could not create the synthetic video/audio fixture.")
+            return
+        }
+
+        try await VideoConversionService.convert(
+            input: input, output: output, title: "Synthetic OST", franchise: "Test Series",
+            batch: 2, batchSlot: 3, submitter: "Test Participant"
+        )
+
+        let asset = AVURLAsset(url: output)
+        #expect(!(try await asset.loadTracks(withMediaType: .audio)).isEmpty)
+        #expect(!(try await asset.loadTracks(withMediaType: .video)).isEmpty)
+        #expect(CMTimeGetSeconds(try await asset.load(.duration)) > 0.5)
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        let frame = try generator.copyCGImage(at: CMTime(seconds: 0.1, preferredTimescale: 600), actualTime: nil)
+        #expect(frame.width == frame.height)
+        let bitmap = NSBitmapImageRep(cgImage: frame)
+        let corner = bitmap.colorAt(x: 12, y: 12)?.usingColorSpace(.deviceRGB)
+        #expect((corner?.redComponent ?? 1) < 0.08)
+        #expect((corner?.greenComponent ?? 1) < 0.08)
+        #expect((corner?.blueComponent ?? 1) < 0.08)
+        let whiteTextPixels = (50..<bitmap.pixelsWide - 50).reduce(into: 0) { count, x in
+            for y in 60..<bitmap.pixelsHigh - 60 {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.redComponent > 0.72 && color.greenComponent > 0.72 && color.blueComponent > 0.72 {
+                    count += 1
+                }
+            }
+        }
+        #expect(whiteTextPixels > 10)
+    }
+}
+#endif

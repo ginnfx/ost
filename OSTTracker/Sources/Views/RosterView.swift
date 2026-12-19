@@ -26,6 +26,9 @@ struct RosterView: View {
     // ephemeral @State (like `search`) — it's a working view, not a saved one.
     @State private var fullyRatedOnly = false
     @State private var showStartRanking = false
+    #if os(macOS)
+    @State private var showRankingGraphics = false
+    #endif
     #if os(iOS)
     @State private var showSliceStandings = false
     #endif
@@ -191,6 +194,10 @@ struct RosterView: View {
                         .font(.ostDisplay(22, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Spacer()
+                    #if os(macOS)
+                    Button { showRankingGraphics = true } label: { Label("Ranking Graphics", systemImage: "photo.stack") }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    #endif
                     #if os(iOS)
                     Menu {
                         ForEach(2...availablePhoneColumns(width: geo.size.width), id: \.self) { count in
@@ -272,6 +279,7 @@ struct RosterView: View {
             #endif
             }
             .animation(Theme.motion(.detail, reduceMotion: reduceMotion), value: selectedOstID)
+            .onChange(of: selectedOstID) { _, value in store.assistantOSTID = value }
             .onChange(of: hasSlices) { _, has in
                 // Never strand the picker on an option it no longer offers (e.g.
                 // the last rating was cleared away).
@@ -316,6 +324,9 @@ struct RosterView: View {
             .padding(24)
             .frame(maxWidth: 430)
         }
+        #if os(macOS)
+        .sheet(isPresented: $showRankingGraphics) { RankingGraphicsView(store: store) }
+        #endif
         #if os(iOS)
         .sheet(isPresented: $showSliceStandings) {
             if let board = store.elimination {
@@ -350,7 +361,10 @@ struct RosterView: View {
                     .font(.ostBody(13))
                     .foregroundStyle(Theme.textDim)
             } else {
-                Text("Loading roster…")
+                Text({
+                    if case .failed = store.phase { return "Roster unavailable. Check the backend status in the header." }
+                    return "Loading roster…"
+                }())
                     .font(.ostBody(13))
                     .foregroundStyle(Theme.textDim)
             }
@@ -394,6 +408,7 @@ struct RosterView: View {
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Theme.bgRaised, in: RoundedRectangle(cornerRadius: 6))
             .frame(maxWidth: searchFocused || !search.isEmpty ? 300 : 200)
+            .findShortcut($searchFocused)
 
             if !store.people.isEmpty {
                 Button {
@@ -485,6 +500,15 @@ struct RosterView: View {
             SoundKit.shared.play(.select)
             selectedOstID = id
         }
+        .contextMenu {
+            Button("Copy title and source", systemImage: "doc.on.doc") {
+                Clipboard.copy(TrackText.line(title: entry.ost.title, source: entry.ost.source))
+            }
+            if let url = TrackText.webURL(entry.ost.externalLink) {
+                Link(destination: url) { Label("Open link", systemImage: "safari") }
+                Button("Copy link", systemImage: "link") { Clipboard.copy(url.absoluteString) }
+            }
+        }
     }
 
     /// Full-width "DAY n · BATCH n" rule between batch groups.
@@ -555,6 +579,7 @@ struct RosterView: View {
             .focusable()
             .focusEffectDisabled()
             .focused($gridFocused)
+            .scrollDismissesKeyboard(.interactively)
             .onKeyPress(.leftArrow) { moveCursor(dx: -1, dy: 0, width: width, proxy: proxy) }
             .onKeyPress(.rightArrow) { moveCursor(dx: 1, dy: 0, width: width, proxy: proxy) }
             .onKeyPress(.upArrow) { moveCursor(dx: 0, dy: -1, width: width, proxy: proxy) }

@@ -51,6 +51,7 @@ struct MacConnectionView: View {
                     Section { Text(errorMessage).foregroundStyle(.red) }
                 }
             }
+            .assistantClearance()
             .navigationTitle("Connect OSTTracker")
         }
     }

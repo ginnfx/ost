@@ -6,7 +6,10 @@ enum AppTab: String, CaseIterable, Identifiable {
     case notes = "Notes"
     case stats = "Stats"
     case batches = "Batches"
+    case collector = "Collector"
     case history = "History"
+    case assistant = "Assistant"
+    case conversion = "Conversion"
     case settings = "Settings"
 
     var id: String { rawValue }
@@ -18,7 +21,10 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .notes: "note.text"
         case .stats: "chart.bar"
         case .batches: "square.stack"
+        case .collector: "viewfinder"
         case .history: "clock.arrow.circlepath"
+        case .assistant: "waveform.and.magnifyingglass"
+        case .conversion: "film"
         case .settings: "gearshape"
         }
     }
@@ -41,6 +47,7 @@ struct RootView: View {
     @State private var sidebarWidth: CGFloat = 200
     @State private var sidebarDragStart: CGFloat?
     @State private var showVisualizer = false
+    @State private var showFloatingAssistant = false
     @Namespace private var navigationSelection
 
     @Environment(\.scenePhase) private var scenePhase
@@ -75,6 +82,7 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Theme.bg)
+
                 }
                 NowPlayingBar(
                     store: store,
@@ -103,17 +111,30 @@ struct RootView: View {
                     .zIndex(4)
                     .transition(.opacity)
             }
+
+            if tab != .assistant && !showVisualizer {
+                FloatingAssistantOverlay(store: store, isOpen: $showFloatingAssistant,
+                                         panelWidth: 390, panelHeight: 560, compact: true)
+                    .padding(.trailing, 22)
+                    .padding(.bottom, 110)
+                    .zIndex(6)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.88, anchor: .bottomTrailing).combined(with: .opacity), removal: .scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity)))
+            }
         }
         .background(Theme.bg)
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .animation(Theme.motion(.feedback, reduceMotion: reduceMotion), value: store.lastError)
         .animation(Theme.motion(.overlay, reduceMotion: reduceMotion), value: attract.isActive)
+        .animation(Theme.motion(.overlay, reduceMotion: reduceMotion), value: tab)
         .sheet(item: $addOstRequest) { request in
             AddOstView(store: store, defaultSubmitterID: request.submitterID)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.onBecameActive() }
+        }
+        .onChange(of: tab) { _, newTab in
+            if newTab == .assistant { showFloatingAssistant = false }
         }
         .onAppear { attract.start() }
         .onDisappear { attract.stop() }
@@ -267,6 +288,7 @@ struct RootView: View {
         SoundKit.shared.play(.tabSwitch)
         withAnimation(Theme.motion(.navigation, reduceMotion: reduceMotion)) {
             tab = section
+            store.assistantScreen = section.rawValue
         }
     }
 
@@ -278,7 +300,10 @@ struct RootView: View {
         case .notes: NotesView(store: store)
         case .stats: StatsView(store: store)
         case .batches: BatchesView(store: store)
+        case .collector: CollectorView(store: store)
         case .history: HistoryView(store: store)
+        case .assistant: ListeningAssistantView(store: store)
+        case .conversion: ConversionView(store: store)
         case .settings: SettingsView()
         }
     }

@@ -32,6 +32,7 @@ public sealed class DetailPage : Page
     {
         SelectionMode = ListViewSelectionMode.None,
         IsItemClickEnabled = true,
+        MaxHeight = 360,   // bounded so the list scrolls inside the page stack
     };
     private readonly TextBlock _lyricsStatus = new() { Foreground = Ui.DimBrush };
     private readonly Grid _lyricsPanel = new() { Visibility = Visibility.Collapsed };
@@ -68,7 +69,7 @@ public sealed class DetailPage : Page
         {
             Spacing = 6,
             Children = { _title, _info, Ui.HStack(play, stop, _lyricsToggle, link, delete) },
-        }), _scores, _lyricsStatus, _status);
+        }), _scores, _lyricsPanel, _lyricsStatus, _status);
     }
 
     private static object? FrameParameter;

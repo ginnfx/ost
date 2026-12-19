@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { HostAccessList } from "@/components/host-access-list";
 
 type RoundState = {
   name: string;
@@ -290,6 +291,11 @@ export function HostRoundControl({ competitionId }: { competitionId: string }) {
         </>
       )}
       {state.status === "complete" && <p>The reveal is complete.</p>}
+      <HostAccessList
+        competitionId={competitionId}
+        participants={state.participants}
+        onChanged={() => void reload(false)}
+      />
     </section>
   );
 }

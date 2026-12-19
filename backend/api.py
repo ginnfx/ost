@@ -14,7 +14,9 @@ Launch (dev, fixed port for UI work against --reload):
     OST_API_TOKEN=dev OST_API_PORT=8765 uvicorn backend.api:app --reload --port 8765
 
 Every HTTP request and the /ws upgrade require the X-OST-Token header
-(dev convenience: /ws also accepts ?token=). The process self-terminates
+(dev convenience: /ws also accepts ?token=). In LAN mode, devices other than
+this machine are further limited to the routes in services/lan_access.py.
+The process self-terminates
 when its parent dies (ppid poll) so a crashed app never leaks a sidecar.
 """
 
@@ -53,14 +55,20 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from ost_tracker.db import history_repo, migrations, notes_repo, ost_repo, people_repo, rating_repo, rounds_repo, settings_repo
+from ost_tracker.db import demo_batches, history_repo, migrations, notes_repo, ost_repo, people_repo, rating_repo, rounds_repo, settings_repo
+from ost_tracker.db.cover_refs import is_cover_of
 from ost_tracker.db.connection import get_db
+from ost_tracker.db.id_floors import reserve_known_ids
 from ost_tracker.db.models import HistoryEntry, Note, Ost, OstStats, Person, Rating
+from ost_tracker.db.person_identity import keep_identity
+from ost_tracker.db.round_people import remember_people
 from ost_tracker.services import batches as batches_service
 from ost_tracker.services import coverart
 from ost_tracker.services import catalog_search
 from ost_tracker.services import elimination as elimination_service
+from ost_tracker.services import lan_access
 from ost_tracker.services import portable
+from ost_tracker.services import sync_guard
 from ost_tracker.services.link_resolver import resolve_playback
 from ost_tracker.services import playback_cache
 from ost_tracker import config as app_config
@@ -96,6 +104,27 @@ logger = logging.getLogger("ost_tracker.playback")
 class PersonOut(BaseModel):
     id: int
     name: str
+    instagram_username: Optional[str] = None
+    instagram_aliases: list[str] = []
+
+
+class CollectorRatingIn(BaseModel):
+    ost_id: int
+    person_id: int
+    score: float
+    expected: Optional[float] = None
+    title: str
+
+
+class CollectorBatchIn(BaseModel):
+    import_id: str
+    ranking: str
+    updates: list[CollectorRatingIn]
+
+
+class InstagramIdentityIn(BaseModel):
+    username: Optional[str] = None
+    aliases: list[str] = []
 
 
 class PersonIn(BaseModel):
@@ -136,6 +165,11 @@ class RetireConfirmIn(BaseModel):
 class HistoryLabelRenameIn(BaseModel):
     old_label: str
     new_label: str
+
+
+class HistoryDemoIn(BaseModel):
+    label: str
+    demo: bool
 
 
 class CompetitionHistoryEntryIn(BaseModel):
@@ -208,12 +242,15 @@ class NotePatch(BaseModel):
 
 
 class HistoryEntryOut(BaseModel):
+    rank: Optional[int] = None
+    score: Optional[float] = None
     id: int
     title: str
     source: Optional[str]
     batch_label: Optional[str]
     sender: Optional[str]
     created_at: str
+    demo: bool = False
 
 
 class BatchSlotOut(BaseModel):
@@ -357,13 +394,14 @@ def _note_out(n: Note) -> NoteOut:
 
 
 def _person_out(p: Person) -> PersonOut:
-    return PersonOut(id=p.id, name=p.name)
+    return PersonOut(id=p.id, name=p.name, instagram_username=p.instagram_username, instagram_aliases=list(p.instagram_aliases))
 
 
 def _history_entry_out(h: HistoryEntry) -> HistoryEntryOut:
     return HistoryEntryOut(
         id=h.id, title=h.title, source=h.source,
-        batch_label=h.batch_label, sender=h.sender, created_at=_iso(h.created_at),
+        batch_label=h.batch_label, sender=h.sender, created_at=_iso(h.created_at), rank=h.rank, score=h.score,
+        demo=h.demo,
     )
 
 
@@ -446,7 +484,7 @@ class Hub:
 
     def broadcast(self, type_: str, payload: object) -> None:
         """Thread-safe fire-and-forget broadcast."""
-        if self.loop is None:
+        if self.loop is None or self.loop.is_closed():
             return
         message = json.dumps({"type": type_, "payload": payload})
         self.loop.call_soon_threadsafe(self._send_all, message)
@@ -478,7 +516,7 @@ def _broadcast_leaderboard() -> None:
     global _leaderboard_due, _leaderboard_thread
     with _leaderboard_lock:
         _leaderboard_due = time.monotonic() + _BROADCAST_WINDOW
-        if _leaderboard_thread is not None and _leaderboard_thread.is_alive():
+        if _leaderboard_thread is not None:
             return
         thread = threading.Thread(target=_leaderboard_worker, daemon=True)
         _leaderboard_thread = thread
@@ -486,19 +524,25 @@ def _broadcast_leaderboard() -> None:
 
 
 def _leaderboard_worker() -> None:
-    global _leaderboard_due
+    """Broadcast until nothing is pending. A change that lands while a board is
+    being computed schedules another round instead of being dropped."""
+    global _leaderboard_due, _leaderboard_thread
     while True:
         with _leaderboard_lock:
-            due = _leaderboard_due
-        remaining = due - time.monotonic()
+            if not _leaderboard_due:
+                _leaderboard_thread = None
+                return
+            remaining = _leaderboard_due - time.monotonic()
+            if remaining <= 0:
+                _leaderboard_due = 0.0
         if remaining > 0:
             time.sleep(remaining)
             continue
-        with _leaderboard_lock:
-            _leaderboard_due = 0.0
-        payload = [_rank_entry(s).model_dump() for s in ost_repo.list_osts_with_stats()]
-        hub.broadcast("leaderboardResorted", payload)
-        return
+        try:
+            payload = [_rank_entry(s).model_dump() for s in ost_repo.list_osts_with_stats()]
+            hub.broadcast("leaderboardResorted", payload)
+        except Exception:
+            logger.exception("leaderboard broadcast failed")
 
 
 _leaderboard_lock = threading.Lock()
@@ -544,16 +588,20 @@ def _emit_phase(ost_id: int, phase: str) -> None:
     hub.broadcast("resolutionProgress", {"ost_id": ost_id, "phase": phase})
 
 
-def _resolve_worker(ost: Ost, play: bool) -> None:
+def _resolve_worker(ost: Ost, play: bool, generation: Optional[int] = None) -> None:
     """Runs the existing resolution pipeline on a worker thread, emitting
-    resolutionProgress phases and (when ``play``) the final playbackState."""
+    resolutionProgress phases and (when ``play``) the final playbackState.
+    ``generation`` identifies the play request; a result that a newer Play or a
+    Stop has superseded is discarded."""
     _resolving.ost_id = ost.id
+    if generation is None:
+        generation = _play_generation
     try:
         if play:
             cached_audio = playback_cache.cached_audio_url(ost)
             if cached_audio:
                 _emit_phase(ost.id, "ready")
-                _set_player(PlaybackState(
+                _finish_play(generation, PlaybackState(
                     status="playing", ost_id=ost.id,
                     stream_url=cached_audio,
                     watch_url=ost_repo.get_playback_watch_url(ost.id),
@@ -564,20 +612,26 @@ def _resolve_worker(ost: Ost, play: bool) -> None:
         cached = ost_repo.get_playback_watch_url(ost.id)
         result = resolve_playback(ost.title, ost.source, ost.external_link, cached)
         if result.watch_url and result.watch_url != cached:
-            ost_repo.set_playback_watch_url(ost.id, result.watch_url)
+            ost_repo.cache_playback_watch_url(ost, result.watch_url)
         if result.stream_url:
             _emit_phase(ost.id, "ready")
-            if play:
+            if play and generation == _play_generation:
                 playable_url = _register_player_stream(result.stream_url, result.stream_headers)
-                _set_player(PlaybackState(
+                if _finish_play(generation, PlaybackState(
                     status="playing", ost_id=ost.id,
                     stream_url=playable_url, watch_url=result.watch_url,
-                ))
-                _spawn(playback_cache.cache_audio, ost, result.watch_url or result.fallback_link)
+                )):
+                    _spawn(playback_cache.cache_audio, ost, result.watch_url or result.fallback_link)
         else:
             _emit_phase(ost.id, "failed")
             if play:
-                _set_player(PlaybackState(status="idle"))
+                _finish_play(generation, PlaybackState(status="idle"))
+    except Exception:
+        # Without this the player would sit at "resolving" forever.
+        logger.exception("resolution failed for OST %s", ost.id)
+        _emit_phase(ost.id, "failed")
+        if play:
+            _finish_play(generation, PlaybackState(status="idle"))
     finally:
         _resolving.ost_id = None
 
@@ -587,6 +641,7 @@ def _resolve_worker(ost: Ost, play: bool) -> None:
 
 _player = PlaybackState(status="idle")
 _player_lock = threading.Lock()
+_play_generation = 0  # bumped by every Play, Stop and round retirement
 _player_stream_sources: dict[str, tuple[str, dict[str, str]]] = {}
 _player_stream_sources_lock = threading.Lock()
 
@@ -603,25 +658,85 @@ def _register_player_stream(url: str, headers: Optional[dict[str, str]]) -> str:
     return f"http://127.0.0.1:{_bound_port}/player/audio/{stream_id}"
 
 
-def _set_player(state: PlaybackState) -> None:
+def _publish_locked(state: PlaybackState) -> None:
+    """Store and broadcast under ``_player_lock`` so clients see states in the
+    order they were applied."""
     global _player
-    with _player_lock:
-        _player = state
+    _player = state
     hub.broadcast("playbackState", state.model_dump())
 
 
+def _set_player(state: PlaybackState) -> None:
+    """Replace the player state, cancelling any resolution still running."""
+    global _play_generation
+    with _player_lock:
+        _play_generation += 1
+        _publish_locked(state)
+
+
+def _begin_play(ost_id: int) -> int:
+    global _play_generation
+    with _player_lock:
+        _play_generation += 1
+        _publish_locked(PlaybackState(status="resolving", ost_id=ost_id))
+        return _play_generation
+
+
+def _finish_play(generation: int, state: PlaybackState) -> bool:
+    """Apply a resolution result if its request is still the current one."""
+    with _player_lock:
+        if generation != _play_generation:
+            return False
+        if state.status == "playing":
+            # Keep a Pause or Seek made while this was resolving.
+            state = state.model_copy(update={
+                "status": "paused" if _player.status == "paused" else "playing",
+                "position": _player.position,
+            })
+        _publish_locked(state)
+        return True
+
+
+def _update_player(**changes) -> PlaybackState:
+    with _player_lock:
+        _publish_locked(_player.model_copy(update=changes))
+        return _player
+
+
+# --- covers: one writer at a time, a manual pick beats the automatic fetch ----
+
+_cover_lock = threading.Lock()
+
+
+def _install_cover(ost_id: int, result: coverart.CoverResult) -> Optional[Ost]:
+    """Keep a staged download. Call with ``_cover_lock`` held."""
+    if ost_repo.get_ost(ost_id) is None:
+        return None
+    path = coverart.install_cover(ost_id, result.path)
+    ost_repo.set_cover(ost_id, str(path), result.accent_hex)
+    return ost_repo.get_ost(ost_id)
+
+
+def _announce_cover(ost: Ost) -> None:
+    hub.broadcast("coverArtReady", {
+        "ost_id": ost.id,
+        "path": ost.cover_image_path,
+        "accent_hex": ost.cover_accent_hex,
+    })
+
+
 def _cover_worker(ost_id: int, title: str, source: Optional[str]) -> None:
-    result = coverart.fetch_cover(ost_id, title, source)
-    if not result.found:
-        return
-    ost_repo.set_cover(ost_id, str(result.path), result.accent_hex)
-    fresh = ost_repo.get_ost(ost_id)
+    with coverart.staged_cover() as staged:
+        result = coverart.fetch_cover(ost_id, title, source, dest=staged)
+        if not result.found:
+            return
+        with _cover_lock:
+            current = ost_repo.get_ost(ost_id)
+            if current is None or current.cover_image_path:
+                return  # deleted, or the user already chose a cover
+            fresh = _install_cover(ost_id, result)
     if fresh:
-        hub.broadcast("coverArtReady", {
-            "ost_id": ost_id,
-            "path": fresh.cover_image_path,
-            "accent_hex": fresh.cover_accent_hex,
-        })
+        _announce_cover(fresh)
 
 
 def _spawn(target, *args) -> None:
@@ -663,7 +778,10 @@ async def _lifespan(app: FastAPI):
     hub.loop = asyncio.get_running_loop()
     # A staged portable import (see /import/portable) is swapped in before the
     # DB opens, so the running connection never fights the file.
-    await asyncio.to_thread(portable.apply_staged_import)
+    try:
+        await asyncio.to_thread(portable.apply_staged_import)
+    except Exception:
+        logger.exception("could not apply the staged import; will retry next launch")
     # Database is thread-safe (single connection, RLock-guarded, see
     # connection.py) — run off the loop so a first-launch backfill can't
     # freeze socket accept while it churns through history rows.
@@ -682,10 +800,17 @@ app = FastAPI(title="OST Tracker sidecar", lifespan=_lifespan)
 async def _require_token(request: Request, call_next):
     # AVPlayer cannot attach the sidecar auth header. Audio URLs include a
     # high-entropy per-play token, so only that endpoint is exempt.
-    if request.url.path.startswith("/player/audio/"):
+    # scope["path"] is what gets routed; request.url is rebuilt from the Host
+    # header, which the caller controls.
+    path = request.scope["path"]
+    if path.startswith("/player/audio/"):
         return await call_next(request)
     if not secrets.compare_digest(request.headers.get("X-OST-Token") or "", TOKEN):
         return JSONResponse({"detail": "invalid token"}, status_code=401)
+    client_host = request.client.host if request.client else None
+    if (LAN_ENABLED and not lan_access.is_loopback(client_host)
+            and not lan_access.remote_may(request.method, path)):
+        return JSONResponse({"detail": "only available on the Mac itself"}, status_code=403)
     return await call_next(request)
 
 
@@ -704,7 +829,7 @@ _SYNC_TABLES = {
     "osts": "id, title, source, submitter_id, cover_accent_hex, external_link, playback_watch_url, created_at",
     "ratings": "id, ost_id, rater_id, score, updated_at",
     "notes": "id, title, note, source, artist, external_link, created_at",
-    "ost_history": "id, title, source, batch_label, sender, created_at",
+    "ost_history": "id, title, source, batch_label, sender, created_at, rank, score",
     "app_settings": "key, value",
     "retired_rounds": "id, retired_at, ost_count, payload, name, restored_at",
 }
@@ -746,8 +871,10 @@ def get_sync_state() -> dict[str, Any]:
 
 
 @app.put("/sync/state")
-def put_sync_state(payload: dict[str, Any]) -> dict[str, str]:
-    """Replace this device's portable data with a validated cloud snapshot."""
+def put_sync_state(payload: dict[str, Any], allow_empty: bool = False) -> dict[str, str]:
+    """Replace this device's portable data with a validated cloud snapshot.
+    A snapshot with no data is refused with 409 while this device has some,
+    unless ``?allow_empty=true``."""
     if payload.get("version") != 1 or not isinstance(payload.get("tables"), dict):
         raise HTTPException(400, "Unsupported sync snapshot")
     tables = payload["tables"]
@@ -755,29 +882,21 @@ def put_sync_state(payload: dict[str, Any]) -> dict[str, str]:
         raise HTTPException(400, "Sync snapshot is missing a data table")
 
     db = get_db()
-    # Artwork paths are private to each device. Keep any local artwork already
-    # cached for matching OST IDs, and never copy a Mac filesystem path to iOS.
-    cover_paths = {
-        row["id"]: row["cover_image_path"]
-        for row in db.query("SELECT id, cover_image_path FROM osts")
-    }
-    for archive in db.query("SELECT payload FROM retired_rounds"):
-        try:
-            archived_osts = json.loads(archive["payload"]).get("osts", [])
-            cover_paths.update({ost["id"]: ost["cover_image_path"] for ost in archived_osts
-                                if ost.get("id") is not None and ost.get("cover_image_path")})
-        except (TypeError, ValueError, AttributeError):
-            continue
     columns = {
         "people": ("id", "name"),
         "osts": ("id", "title", "source", "submitter_id", "cover_image_path", "cover_accent_hex", "external_link", "playback_watch_url", "created_at"),
         "ratings": ("id", "ost_id", "rater_id", "score", "updated_at"),
         "notes": ("id", "title", "note", "source", "artist", "external_link", "created_at"),
-        "ost_history": ("id", "title", "source", "batch_label", "sender", "created_at"),
+        "ost_history": ("id", "title", "source", "batch_label", "sender", "created_at", "rank", "score"),
         "app_settings": ("key", "value"),
         "retired_rounds": ("id", "retired_at", "ost_count", "payload", "name", "restored_at"),
     }
+    local_identities = db.query("SELECT id, name, instagram_username, instagram_aliases FROM people")
     with db.transaction() as conn:
+        if not allow_empty and sync_guard.would_wipe_library(conn, tables):
+            raise HTTPException(409, "Refusing to replace this library with an empty snapshot")
+        # Artwork paths and archived names held here survive the replacement.
+        local = sync_guard.LocalState(conn)
         for table in ("ratings", "osts", "notes", "ost_history", "retired_rounds", "people", "app_settings"):
             conn.execute(f"DELETE FROM {table}")
         for table in ("people", "osts", "ratings", "notes", "ost_history", "app_settings", "retired_rounds"):
@@ -791,16 +910,9 @@ def put_sync_state(payload: dict[str, Any]) -> dict[str, str]:
                 if not isinstance(row, dict):
                     raise HTTPException(400, "Invalid row in sync snapshot")
                 if table == "osts":
-                    row = {**row, "cover_image_path": cover_paths.get(row.get("id"))}
+                    row = {**row, "cover_image_path": local.cover_for(row)}
                 elif table == "retired_rounds" and isinstance(row.get("payload"), str):
-                    try:
-                        archived_payload = json.loads(row["payload"])
-                        for ost in archived_payload.get("osts", []):
-                            if ost.get("id") in cover_paths:
-                                ost["cover_image_path"] = cover_paths[ost["id"]]
-                        row = {**row, "payload": json.dumps(archived_payload, separators=(",", ":"), sort_keys=True)}
-                    except (TypeError, ValueError, AttributeError):
-                        pass
+                    row = {**row, "payload": local.localize_archive(row.get("id"), row["payload"])}
                 try:
                     values = [
                         row.get(column).replace("T", " ", 1)
@@ -811,6 +923,12 @@ def put_sync_state(payload: dict[str, Any]) -> dict[str, str]:
                     conn.execute(statement, values)
                 except Exception as exc:
                     raise HTTPException(400, f"Invalid {table} row: {exc}") from exc
+        for identity in local_identities:
+            kept = conn.execute("UPDATE people SET instagram_username = ?, instagram_aliases = ? WHERE id = ? AND name = ?", (identity["instagram_username"], identity["instagram_aliases"], identity["id"], identity["name"]))
+            if not kept.rowcount and not conn.execute("SELECT 1 FROM people WHERE name = ?", (identity["name"],)).fetchone():
+                keep_identity(conn, identity["name"], identity["instagram_username"], identity["instagram_aliases"])
+        remember_people(conn)
+        reserve_known_ids(conn, app_config.covers_dir())
     return {"status": "ok"}
 
 
@@ -818,10 +936,10 @@ def put_sync_state(payload: dict[str, Any]) -> dict[str, str]:
 def get_cover(ost_id: int) -> FileResponse:
     """Send Mac-cached artwork to a paired iPhone without exposing file paths."""
     ost = ost_repo.get_ost(ost_id)
-    expected = app_config.covers_dir() / f"cover_{ost_id}.jpg"
-    if not ost or not ost.cover_image_path or Path(ost.cover_image_path) != expected or not expected.is_file():
+    path = ost.cover_image_path if ost else None
+    if not path or not is_cover_of(path, ost_id, app_config.covers_dir()) or not Path(path).is_file():
         raise HTTPException(404, "Cover not found")
-    return FileResponse(expected, media_type="image/jpeg")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 # --- people -------------------------------------------------------------------
@@ -835,6 +953,11 @@ def get_people() -> list[PersonOut]:
 @app.post("/people", status_code=201)
 def post_person(body: PersonIn) -> PersonOut:
     return _person_out(people_repo.add_person(body.name))
+
+
+@app.put("/people/{person_id}/instagram")
+def update_instagram_identity(person_id: int, body: InstagramIdentityIn) -> PersonOut:
+    return _person_out(people_repo.update_instagram_identity(person_id, body.username, body.aliases))
 
 
 @app.delete("/people/{person_id}", status_code=204, response_model=None)
@@ -924,6 +1047,11 @@ def get_history_matches(
 @app.patch("/history/label")
 def patch_history_label(body: HistoryLabelRenameIn) -> dict:
     return rounds_repo.rename_history_label(body.old_label, body.new_label)
+
+
+@app.patch("/history/demo")
+def patch_history_demo(body: HistoryDemoIn) -> dict:
+    return demo_batches.set_demo(body.label, body.demo)
 
 
 @app.post("/history/import-competition")
@@ -1018,18 +1146,15 @@ def set_ost_cover(ost_id: int, body: CoverSetIn) -> OstOut:
     ost = ost_repo.get_ost(ost_id)
     if ost is None:
         raise HTTPException(404, "OST not found")
-    result = coverart.import_cover_from_url(ost_id, body.image_url)
-    if not result.found:
-        raise HTTPException(422, "Could not download that image")
-    ost_repo.set_cover(ost_id, str(result.path), result.accent_hex)
-    fresh = ost_repo.get_ost(ost_id)
+    with coverart.staged_cover() as staged:
+        result = coverart.import_cover_from_url(ost_id, body.image_url, dest=staged)
+        if not result.found:
+            raise HTTPException(422, "Could not download that image")
+        with _cover_lock:
+            fresh = _install_cover(ost_id, result)
     if fresh is None:
-        raise HTTPException(500, "OST was not updated")
-    hub.broadcast("coverArtReady", {
-        "ost_id": ost_id,
-        "path": fresh.cover_image_path,
-        "accent_hex": fresh.cover_accent_hex,
-    })
+        raise HTTPException(404, "OST not found")
+    _announce_cover(fresh)
     _broadcast_leaderboard()
     return _ost_out(fresh)
 
@@ -1042,6 +1167,20 @@ def get_ratings(rater_id: Optional[int] = Query(None)) -> list[RatingOut]:
     if rater_id is not None:
         return [_rating_out(r) for r in rating_repo.ratings_for_rater(rater_id)]
     return [_rating_out(r) for r in rating_repo.all_ratings()]
+
+
+@app.post("/collector/import")
+def import_collector_batch(body: CollectorBatchIn) -> dict:
+    result = rating_repo.collector_apply(body.import_id, body.ranking, [item.model_dump() for item in body.updates])
+    _broadcast_leaderboard()
+    return result
+
+
+@app.post("/collector/import/{import_id}/rollback")
+def rollback_collector_batch(import_id: str) -> dict:
+    result = rating_repo.collector_rollback(import_id)
+    _broadcast_leaderboard()
+    return result
 
 
 @app.post("/ratings/bulk")
@@ -1304,25 +1443,19 @@ def player_play(body: PlayIn) -> PlaybackState:
     ost = ost_repo.get_ost(body.ost_id)
     if ost is None:
         raise HTTPException(404, "OST not found")
-    _set_player(PlaybackState(status="resolving", ost_id=ost.id))
-    _spawn(_resolve_worker, ost, True)
+    generation = _begin_play(ost.id)
+    _spawn(_resolve_worker, ost, True, generation)
     return _player
 
 
 @app.post("/player/pause")
 def player_pause() -> PlaybackState:
-    with _player_lock:
-        state = _player.model_copy(update={"status": "paused"})
-    _set_player(state)
-    return state
+    return _update_player(status="paused")
 
 
 @app.post("/player/seek")
 def player_seek(body: SeekIn) -> PlaybackState:
-    with _player_lock:
-        state = _player.model_copy(update={"position": body.position})
-    _set_player(state)
-    return state
+    return _update_player(position=body.position)
 
 
 @app.post("/player/stop")

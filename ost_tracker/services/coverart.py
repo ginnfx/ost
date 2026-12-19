@@ -18,17 +18,22 @@ UI guarantees a placeholder, so a ``None`` here is always survivable.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from ost_tracker.config import COVER_STORE_SIZE, covers_dir, get_bing_api_key
-from ost_tracker.services import images
+from ost_tracker.config import COVER_STORE_SIZE, app_support_dir, covers_dir, get_bing_api_key
+from ost_tracker.db.connection import get_db
+from ost_tracker.db.cover_refs import names_held_by_others
+from ost_tracker.services import images, safe_fetch
 
 _ITUNES_ENDPOINT = "https://itunes.apple.com/search"
 _MUSICBRAINZ_ENDPOINT = "https://musicbrainz.org/ws/2/release/"
@@ -44,6 +49,7 @@ _BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
 )
 _TIMEOUT = httpx.Timeout(12.0, connect=6.0)
+MAX_COVER_BYTES = 15 * 1024 * 1024
 
 
 class CoverSource(str, Enum):
@@ -163,7 +169,28 @@ def _download(client: httpx.Client, url: str, dest: Path) -> tuple[Optional[Path
 
 
 def cover_path_for(ost_id: int) -> Path:
-    return covers_dir() / f"cover_{ost_id}.jpg"
+    """Where this OST's cover may be written: ``cover_<id>.jpg``, or a
+    numbered sibling when another OST or a retired round holds that name."""
+    with get_db().transaction() as conn:
+        held = names_held_by_others(conn, ost_id)
+    name, number = f"cover_{ost_id}.jpg", 2
+    while name in held:
+        name, number = f"cover_{ost_id}-{number}.jpg", number + 1
+    return covers_dir() / name
+
+
+@contextmanager
+def staged_cover() -> Iterator[Path]:
+    """A scratch file to download into before deciding whether to keep it."""
+    with tempfile.TemporaryDirectory(prefix=".cover-", dir=app_support_dir()) as folder:
+        yield Path(folder) / "cover.jpg"
+
+
+def install_cover(ost_id: int, staged: Path) -> Path:
+    """Move a staged download into this OST's cover file."""
+    final = cover_path_for(ost_id)
+    os.replace(staged, final)
+    return final
 
 
 # --- orchestration ----------------------------------------------------------
@@ -173,13 +200,14 @@ def fetch_cover(
     title: str,
     source: Optional[str] = None,
     client: Optional[httpx.Client] = None,
+    dest: Optional[Path] = None,
 ) -> CoverResult:
     """Run the full pipeline for one OST and cache the result to disk.
 
     Returns a :class:`CoverResult`; ``result.path`` is ``None`` when all three
     stages miss (expected for obscure/doujin OSTs — the user overrides manually).
     """
-    dest = cover_path_for(ost_id)
+    dest = dest or cover_path_for(ost_id)
     owns_client = client is None
     if client is None:
         client = httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": _USER_AGENT})
@@ -203,14 +231,26 @@ def fetch_cover(
             client.close()
 
 
-def import_cover_from_url(ost_id: int, url: str, client: Optional[httpx.Client] = None) -> CoverResult:
-    """Manual override: fetch a user-pasted image URL and cache it."""
-    dest = cover_path_for(ost_id)
+def import_cover_from_url(
+    ost_id: int,
+    url: str,
+    client: Optional[httpx.Client] = None,
+    dest: Optional[Path] = None,
+) -> CoverResult:
+    """Manual override: fetch a user-pasted image URL and cache it. Only public
+    http(s) addresses are fetched (see services/safe_fetch.py)."""
+    dest = dest or cover_path_for(ost_id)
     owns_client = client is None
     if client is None:
         client = httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": _USER_AGENT})
     try:
-        saved, accent_hex = _download(client, url, dest)
+        try:
+            content = safe_fetch.fetch_public_bytes(
+                client, url, headers={"User-Agent": _USER_AGENT}, max_bytes=MAX_COVER_BYTES
+            )
+            saved, accent_hex = images.save_cover_from_bytes(content, dest, COVER_STORE_SIZE)
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
+            saved, accent_hex = None, None
         return CoverResult(path=saved, source=CoverSource.NONE if saved is None else CoverSource.ITUNES,
                            accent_hex=accent_hex)
     finally:

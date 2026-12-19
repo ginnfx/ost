@@ -7,7 +7,7 @@ source "$(dirname "$0")/config.sh"
 
 [[ -x "$PYTHON_BIN" ]] || { echo "run 01_fetch_runtime.sh first" >&2; exit 1; }
 
-"$RUNTIME_DIR/uv" pip install --python "$PYTHON_BIN" --upgrade "${BUNDLE_DEPS[@]}"
+"$RUNTIME_DIR/uv" pip install --python "$PYTHON_BIN" --require-hashes -r "$REQUIREMENTS_LOCK"
 
 "$PYTHON_BIN" - <<'EOF'
 import fastapi, httpx, PIL, uvicorn, yt_dlp, python_multipart

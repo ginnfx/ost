@@ -20,6 +20,7 @@ public sealed class RosterPage : Page
     private readonly ComboBox _filter = new() { PlaceholderText = "All submitters" };
     private readonly TextBlock _status = new();
     private bool _revealed = true;
+    private int _renderGeneration;
 
     private List<RankEntry> _entries = new();
 
@@ -70,17 +71,23 @@ public sealed class RosterPage : Page
 
     private async Task RenderAsync()
     {
-        _cards.Children.Clear();
+        // Each keystroke starts a render and card building awaits cover loads,
+        // so only the newest one may touch the list.
+        int generation = ++_renderGeneration;
         string query = _search.Text.Trim();
         string? submitter = _filter.SelectedItem as string;
         var visible = _entries.Where(e =>
             (query.Length == 0 || e.Ost.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
             && (submitter == null || e.Ost.SubmitterName == submitter)).ToList();
 
+        var cards = new List<Border>(visible.Count);
         foreach (var entry in visible)
         {
-            _cards.Children.Add(await BuildCard(entry));
+            cards.Add(await BuildCard(entry));
+            if (generation != _renderGeneration) return;
         }
+        _cards.Children.Clear();
+        foreach (var card in cards) _cards.Children.Add(card);
         _status.Text = $"{visible.Count} of {_entries.Count} — reveal {( _revealed ? "unlocked" : "locked")}";
     }
 

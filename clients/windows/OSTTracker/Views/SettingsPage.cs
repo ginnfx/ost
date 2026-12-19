@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using OstTracker.Networking;
 using OstTracker.Sidecar;
+using OstTracker.Themes;
 
 namespace OstTracker.Views;
 
@@ -38,8 +39,15 @@ public sealed class SettingsPage : Page
             };
             swatch.PointerPressed += (_, _) =>
             {
-                Windows.Storage.ApplicationData.Current.LocalSettings.Values["accentHex"] = hex;
-                _info.Text = $"Chrome accent set to {hex}";
+                try
+                {
+                    AccentStore.Save(DataHome.Dir, hex);
+                    _info.Text = $"Chrome accent set to {hex}";
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _info.Text = $"Could not save the accent: {ex.Message}";
+                }
             };
             row.Children.Add(swatch);
         }
@@ -51,7 +59,7 @@ public sealed class SettingsPage : Page
         try
         {
             var board = await AppServices.Client!.GetElimination();
-            var saved = Windows.Storage.ApplicationData.Current.LocalSettings.Values["accentHex"] as string;
+            var saved = AccentStore.Load(DataHome.Dir);
             _info.Text =
                 $"Data dir:      {DataHome.Dir}\n" +
                 $"Sidecar port:  {SidecarProcess.Instance.Port}\n" +

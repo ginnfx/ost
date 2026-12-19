@@ -1,6 +1,6 @@
 import { generateAuthenticationOptions } from "@simplewebauthn/server";
 import { cookies } from "next/headers";
-import { SafeDatabaseError, withAppRole } from "@/lib/server/database";
+import { withAppRole } from "@/lib/server/database";
 import {
   failedRequest,
   privateJson,
@@ -19,17 +19,21 @@ export async function POST(request: Request) {
   if (!sameOriginRequest(request)) return unavailable();
   try {
     const { rpID } = webAuthnConfig();
-    const options = await withAppRole(async (db) => {
-      const limit = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["login", sha256(clientAddress(request)), 12, 900],
-      );
-      if (!limit.rows[0]?.allowed) throw new SafeDatabaseError("RATE_LIMITED");
-      return generateAuthenticationOptions({
-        rpID,
-        userVerification: "required",
-      });
-    });
+    const options = await withAppRole(
+      async () => {
+        return generateAuthenticationOptions({
+          rpID,
+          userVerification: "required",
+        });
+      },
+      undefined,
+      {
+        action: "login",
+        subject: sha256(clientAddress(request)),
+        limit: 12,
+        windowSeconds: 900,
+      },
+    );
     const store = await cookies();
     store.set(
       COOKIE,

@@ -12,12 +12,11 @@ export async function POST(request: Request) {
   const body = schema.safeParse(await request.json().catch(() => null));
   if (!body.success) return unavailable();
   try {
-    await withAppRole(async (db) => {
-      const { rows } = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["login", sha256(clientAddress(request)), 30, 900],
-      );
-      if (!rows[0]?.allowed) throw new Error("RATE_LIMITED");
+    await withAppRole(async () => undefined, undefined, {
+      action: "login",
+      subject: sha256(clientAddress(request)),
+      limit: 30,
+      windowSeconds: 900,
     });
     const client = createClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,

@@ -19,36 +19,39 @@ export async function PUT(request: Request) {
   if (!body.success)
     return privateJson({ error: "Choose a rating from 1 to 10." }, 400);
   try {
-    const version = await withCurrentUser(async (db, userId) => {
-      const limit = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["rating", sha256(userId), 1200, 3600],
-      );
-      if (!limit.rows[0]?.allowed) throw new Error("RATE_LIMITED");
-      let result;
-      try {
-        result = await db.query<{ save_listening_rating: string }>(
-          "select private.save_listening_rating($1,$2::smallint,$3,$4::smallint,$5::bigint)",
-          [
-            body.data.competitionId,
-            body.data.batch,
-            body.data.listeningId,
-            body.data.score,
-            body.data.expectedVersion,
-          ],
-        );
-      } catch (error) {
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          "code" in error &&
-          error.code === "40001"
-        )
-          throw new StaleRatingError("The rating changed on another device.");
-        throw error;
-      }
-      return Number(result.rows[0]?.save_listening_rating);
-    });
+    const version = await withCurrentUser(
+      async (db) => {
+        let result;
+        try {
+          result = await db.query<{ save_listening_rating: string }>(
+            "select private.save_listening_rating($1,$2::smallint,$3,$4::smallint,$5::bigint)",
+            [
+              body.data.competitionId,
+              body.data.batch,
+              body.data.listeningId,
+              body.data.score,
+              body.data.expectedVersion,
+            ],
+          );
+        } catch (error) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "40001"
+          )
+            throw new StaleRatingError("The rating changed on another device.");
+          throw error;
+        }
+        return Number(result.rows[0]?.save_listening_rating);
+      },
+      (userId) => ({
+        action: "rating",
+        subject: sha256(userId),
+        limit: 1200,
+        windowSeconds: 3600,
+      }),
+    );
     return privateJson({ saved: true, version });
   } catch (error) {
     if (error instanceof Error && error.message === "RATE_LIMITED")

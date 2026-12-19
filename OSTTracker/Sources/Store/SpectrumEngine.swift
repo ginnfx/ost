@@ -1,6 +1,7 @@
 // Live frequency bands from whatever AVPlayer is playing. An
 // MTAudioProcessingTap on the player item's audio track hands us the decoded
 // PCM mid-flight; vDSP FFTs it into log-spaced bands the visualizer polls.
+// The level maths lives in SpectrumLevels.swift.
 // The tap process callback runs on the realtime audio thread, so everything it
 // touches is preallocated and the shared-state critical section is tiny.
 
@@ -41,7 +42,12 @@ nonisolated final class SpectrumEngine: @unchecked Sendable {
     private var sampleRate: Double = 44100
     private var isNonInterleaved = true
     private var channelCount = 2
-    private var bandBinRanges: [Range<Int>] = []
+    private var bandEdges: [SpectrumBands.Edge] = []
+    private let tilt = (0..<bandCount).map { SpectrumNormalizer.tilt(band: $0, count: bandCount) }
+    private var normalizer = SpectrumNormalizer()
+
+    private static let attackSeconds: Float = 0.03
+    private static let releaseSeconds: Float = 0.2
 
     init() {
         log2n = vDSP_Length(log2(Float(fftSize)))
@@ -52,26 +58,13 @@ nonisolated final class SpectrumEngine: @unchecked Sendable {
         realPart = [Float](repeating: 0, count: fftSize / 2)
         imagPart = [Float](repeating: 0, count: fftSize / 2)
         magnitudes = [Float](repeating: 0, count: fftSize / 2)
-        rebuildBandRanges()
+        rebuildBandEdges()
     }
 
     deinit { vDSP_destroy_fftsetup(fftSetup) }
 
-    /// Log-spaced band edges 40Hz–14kHz mapped to FFT bins for the current
-    /// sample rate. Every band keeps at least one bin.
-    private func rebuildBandRanges() {
-        let nyquist = sampleRate / 2
-        let binHz = nyquist / Double(fftSize / 2)
-        let low = 40.0, high = min(14000.0, nyquist - binHz)
-        var ranges: [Range<Int>] = []
-        for band in 0..<Self.bandCount {
-            let f0 = low * pow(high / low, Double(band) / Double(Self.bandCount))
-            let f1 = low * pow(high / low, Double(band + 1) / Double(Self.bandCount))
-            let b0 = max(1, Int(f0 / binHz))
-            let b1 = max(b0 + 1, min(fftSize / 2, Int(f1 / binHz)))
-            ranges.append(b0..<b1)
-        }
-        bandBinRanges = ranges
+    private func rebuildBandEdges() {
+        bandEdges = SpectrumBands.edges(sampleRate: sampleRate, fftSize: fftSize, count: Self.bandCount)
     }
 
     // MARK: Tap lifecycle (called from the tap C callbacks)
@@ -80,10 +73,11 @@ nonisolated final class SpectrumEngine: @unchecked Sendable {
         sampleRate = format.mSampleRate
         isNonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         channelCount = Int(format.mChannelsPerFrame)
-        rebuildBandRanges()
+        normalizer = SpectrumNormalizer()
+        rebuildBandEdges()
     }
 
-    fileprivate func consume(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+    func consume(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
         guard frameCount > 0 else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         guard let first = buffers.first, let data = first.mData else { return }
@@ -118,22 +112,21 @@ nonisolated final class SpectrumEngine: @unchecked Sendable {
         }
         var scale = Float(1.0 / Float(fftSize))
         vDSP_vsmul(magnitudes, 1, &scale, &magnitudes, 1, vDSP_Length(fftSize / 2))
-        for (i, range) in bandBinRanges.enumerated() {
-            var mean: Float = 0
-            magnitudes.withUnsafeBufferPointer { mags in
-                vDSP_meanv(mags.baseAddress! + range.lowerBound, 1, &mean, vDSP_Length(range.count))
+        magnitudes.withUnsafeBufferPointer { bins in
+            for index in bandEdges.indices {
+                let magnitude = SpectrumBands.magnitude(bins, in: bandEdges[index])
+                newBands[index] = 20 * log10(magnitude + 1e-9) + tilt[index]
             }
-            // -55dB..-8dB -> 0..1 reads lively without pinning quiet passages to zero.
-            let db = 20 * log10(mean + 1e-9)
-            newBands[i] = max(0, min(1, (db + 55) / 47))
         }
+        let elapsed = Float(Double(frameCount) / max(sampleRate, 1))
+        normalizer.normalize(&newBands, elapsed: elapsed)
 
         lock.lock()
         for i in 0..<Self.bandCount {
-            let old = bands[i]
-            // Fast attack, slower release — bars snap up and fall smoothly.
-            bands[i] = newBands[i] > old ? old * 0.35 + newBands[i] * 0.65
-                                         : old * 0.80 + newBands[i] * 0.20
+            bands[i] = SpectrumFollower.next(
+                from: bands[i], toward: newBands[i], elapsed: elapsed,
+                attack: Self.attackSeconds, release: Self.releaseSeconds
+            )
         }
         lastUpdate = CFAbsoluteTimeGetCurrent()
         lock.unlock()

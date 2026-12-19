@@ -1,10 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import {
-  HostAccessDenied,
-  SafeDatabaseError,
-  withHost,
-} from "@/lib/server/database";
+import { HostAccessDenied, withHost } from "@/lib/server/database";
 import { supabaseAdmin } from "@/lib/server/admin-auth";
 import { opaqueToken, sha256 } from "@/lib/server/webauthn";
 import {
@@ -31,39 +27,43 @@ export async function POST(request: Request) {
     return failedRequest();
   }
   try {
-    const inviteUrl = await withHost(async (db, userId) => {
-      const limited = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["invite", sha256(userId), 20, 3600],
-      );
-      if (!limited.rows[0]?.allowed)
-        throw new SafeDatabaseError("RATE_LIMITED");
-      const admin = supabaseAdmin();
-      // Supabase Auth requires an email-shaped identity. This reserved .invalid address is opaque,
-      // cannot receive mail, and is never shown to participants or used for delivery.
-      const email = `participant-${randomBytes(18).toString("hex")}@participants.invalid`;
-      const { data, error } = await admin.auth.admin.createUser({
-        email,
-        email_confirm: true,
-        app_metadata: {},
-      });
-      if (error || !data.user) throw new Error("INVITE_CREATE_FAILED");
-      const token = opaqueToken();
-      try {
-        await db.query("select private.create_invite($1,$2,$3,$4,$5,$6)", [
-          parsed.data.competitionId,
+    const inviteUrl = await withHost(
+      async (db, userId) => {
+        const admin = supabaseAdmin();
+        // Supabase Auth requires an email-shaped identity. This reserved .invalid address is opaque,
+        // cannot receive mail, and is never shown to participants or used for delivery.
+        const email = `participant-${randomBytes(18).toString("hex")}@participants.invalid`;
+        const { data, error } = await admin.auth.admin.createUser({
           email,
-          sha256(token),
-          new Date(Date.now() + 7 * 86400_000).toISOString(),
-          userId,
-          data.user.id,
-        ]);
-      } catch (error) {
-        await admin.auth.admin.deleteUser(data.user.id).catch(() => undefined);
-        throw error;
-      }
-      return `${inviteBase}#${token}`;
-    });
+          email_confirm: true,
+          app_metadata: {},
+        });
+        if (error || !data.user) throw new Error("INVITE_CREATE_FAILED");
+        const token = opaqueToken();
+        try {
+          await db.query("select private.create_invite($1,$2,$3,$4,$5,$6)", [
+            parsed.data.competitionId,
+            email,
+            sha256(token),
+            new Date(Date.now() + 7 * 86400_000).toISOString(),
+            userId,
+            data.user.id,
+          ]);
+        } catch (error) {
+          await admin.auth.admin
+            .deleteUser(data.user.id)
+            .catch(() => undefined);
+          throw error;
+        }
+        return `${inviteBase}#${token}`;
+      },
+      (userId) => ({
+        action: "invite",
+        subject: sha256(userId),
+        limit: 20,
+        windowSeconds: 3600,
+      }),
+    );
     return privateJson({ inviteUrl }, 201);
   } catch (error) {
     if (error instanceof Error && error.message === "RATE_LIMITED")

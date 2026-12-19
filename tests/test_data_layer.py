@@ -3,8 +3,10 @@ deletes, leaderboard stats, reveal logic, and the notes/competition boundary."""
 
 from __future__ import annotations
 
+import json
 import pytest
 
+from ost_tracker.db.connection import get_db
 from ost_tracker.db import history_repo, notes_repo, ost_repo, people_repo, rating_repo, settings_repo
 from ost_tracker.services import rater_stats, reveal, statistics
 
@@ -143,6 +145,58 @@ def test_deleting_ost_cascades_ratings(fresh_db):
     rating_repo.upsert_rating(ost_id, alice.id, 5)
     ost_repo.delete_ost(ost_id)
     assert rating_repo.total_ratings() == 0
+
+
+def test_deleting_ost_removes_history_and_batch_references(fresh_db):
+    from ost_tracker.services import batches
+
+    alice = people_repo.add_person("Alice")
+    removed_id = ost_repo.add_ost("Converted Song", "Test Game", alice.id)
+    kept_id = ost_repo.add_ost("Keep This Song", "Other Game", alice.id)
+    settings_repo.set_setting("batch_assignment", json.dumps({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "batches": [[removed_id, kept_id], []],
+    }))
+    settings_repo.set_setting("batch_pins", json.dumps([removed_id, kept_id]))
+
+    ost_repo.delete_ost(removed_id)
+
+    assert history_repo.find_matches("Converted Song", "Test Game") == []
+    assert history_repo.find_matches("Keep This Song", "Other Game")
+    assignment = json.loads(settings_repo.get_setting("batch_assignment"))
+    assert removed_id not in [ost_id for batch in assignment["batches"] for ost_id in batch]
+    assert kept_id in [ost_id for batch in assignment["batches"] for ost_id in batch]
+    assert json.loads(settings_repo.get_setting("batch_pins")) == [kept_id]
+
+
+def test_deleting_ost_removes_history_for_non_ascii_titles(fresh_db):
+    alice = people_repo.add_person("Alice")
+    ost_id = ost_repo.add_ost("Électro Ünder", "Ōkami", alice.id)
+    assert history_repo.find_matches("Électro Ünder", "Ōkami")
+
+    ost_repo.delete_ost(ost_id)
+
+    assert history_repo.find_matches("Électro Ünder", "Ōkami") == []
+
+
+def test_deleting_ost_keeps_past_batch_history(fresh_db):
+    from ost_tracker.db.migrations import seed_history_from_batches
+
+    seed_history_from_batches()
+    before = len(history_repo.find_matches("Main Theme"))
+    # A sourceless roster OST with a seeded title; bypass add_ost's duplicate
+    # guard to model a pre-existing roster row.
+    ost_id = get_db().execute(
+        "INSERT INTO osts (title, source) VALUES ('Main Theme', NULL)"
+    )
+    get_db().execute(
+        "INSERT INTO ost_history (title, source, batch_label) VALUES ('Main Theme', NULL, ?)",
+        (ost_repo.current_ranking_label(),),
+    )
+
+    ost_repo.delete_ost(ost_id)
+
+    assert len(history_repo.find_matches("Main Theme")) == before
 
 
 def test_delete_rating_clears_cell(fresh_db):

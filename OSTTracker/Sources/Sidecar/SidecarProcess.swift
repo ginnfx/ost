@@ -79,6 +79,9 @@ final class SidecarProcess {
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.standardError
         try process.run()
+        // Only the child owns the writer. Keeping our copy open prevents EOF
+        // when Python exits before emitting its handshake.
+        try? stdoutPipe.fileHandleForWriting.close()
         print("GATE sidecar_launched pid=\(process.processIdentifier)")
 
         // The handshake read races a watchdog: a sidecar that spawns but never
@@ -92,7 +95,10 @@ final class SidecarProcess {
             throw SidecarError.exitedBeforeHandshake
         }
         let watchdog = Task {
-            try? await Task.sleep(for: Self.handshakeTimeout)
+            do { try await Task.sleep(for: Self.handshakeTimeout) } catch { return }
+            // FileHandle async bytes may remain blocked after task cancellation.
+            // Terminating the child closes its writer and unblocks the reader.
+            if process.isRunning { process.terminate() }
             readTask.cancel()
         }
         let shake: SidecarHandshake

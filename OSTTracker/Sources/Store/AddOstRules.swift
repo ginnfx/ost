@@ -32,7 +32,7 @@ enum AddOstRules {
         guard !normTitle.isEmpty else { return nil }
         let normSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return history.first { entry in
-            guard entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTitle
+            guard !entry.isDemo, entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTitle
             else { return false }
             let entrySource = (entry.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return entrySource.isEmpty || normSource.isEmpty || entrySource == normSource

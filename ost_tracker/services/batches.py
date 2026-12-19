@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -280,6 +281,36 @@ def _load_payload() -> Optional[dict]:
         return None
 
 
+def remove_ost_references(ost_id: int, conn: sqlite3.Connection) -> None:
+    """Drop an OST id from persisted batch order and pin settings as part of
+    the caller's database transaction."""
+    row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (_ASSIGNMENT_KEY,)).fetchone()
+    if row is not None:
+        try:
+            payload = json.loads(row[0])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("batches"), list):
+            payload["batches"] = [
+                [item for item in batch if item != ost_id] if isinstance(batch, list) else batch
+                for batch in payload["batches"]
+            ]
+            conn.execute(
+                "UPDATE app_settings SET value = ? WHERE key = ?",
+                (json.dumps(payload), _ASSIGNMENT_KEY),
+            )
+
+    pins_row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (_PINS_KEY,)).fetchone()
+    if pins_row is not None:
+        try:
+            pins = json.loads(pins_row[0])
+        except (ValueError, TypeError):
+            pins = None
+        if isinstance(pins, list):
+            conn.execute(
+                "UPDATE app_settings SET value = ? WHERE key = ?",
+                (json.dumps([item for item in pins if item != ost_id]), _PINS_KEY),
+            )
 def _chunk(flat: list[int], sizes: list[int]) -> list[list[int]]:
     out: list[list[int]] = []
     idx = 0

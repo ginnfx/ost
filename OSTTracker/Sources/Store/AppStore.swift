@@ -8,6 +8,10 @@ import Observation
 @Observable
 final class AppStore {
     static let shared = AppStore()
+    var assistantScreen = "Roster"
+    var assistantOSTID: Int?
+    var assistantPersonID: Int?
+    var assistantBatch: Int?
 
     enum Phase: Equatable {
         case launching
@@ -58,6 +62,9 @@ final class AppStore {
 
     #if os(macOS)
     private var sidecar = SidecarProcess()
+    /// True while a converted file plays locally; backend playback events are
+    /// ignored then so they can't swap the player back to a stream.
+    private var hasLocalConvertedPlayback = false
     #endif
     private(set) var client: (any OSTBackend)?
     #if os(iOS)
@@ -141,6 +148,9 @@ final class AppStore {
             let port = 0
             configurePlaybackBackend()
             #else
+            // A Foundation Process launches once; a retry needs a fresh one.
+            sidecar.terminate()
+            sidecar = SidecarProcess()
             let shake = try await sidecar.launch()
             lanPairingCode = UserDefaults.standard.bool(forKey: "ost.lan.enabled") ? shake.token : nil
             let client: any OSTBackend = BackendClient(port: shake.port, token: shake.token)
@@ -191,6 +201,11 @@ final class AppStore {
             startCloudSyncLoop(client)
             startCoverSyncLoop(client)
         } catch {
+            #if os(macOS)
+            sidecar.terminate()
+            client = nil
+            lanPairingCode = nil
+            #endif
             phase = .failed(String(describing: error))
             print("GATE failed error=\(error)")
         }
@@ -229,6 +244,12 @@ final class AppStore {
         guard let client else { throw BackupError.notReady }
         try await client.importCompetitionHistory(sourceId: sourceId, name: name, entries: entries)
         self.history = try await client.history()
+    }
+
+    /// Read-only archive access for the assistant; never restores a round.
+    func assistantRoundArchive(id: Int) async throws -> RoundArchiveDetail {
+        guard let client else { throw BackupError.notReady }
+        return try await client.roundArchive(id: id)
     }
 
     func legacyRoundArchives() async throws -> [RoundArchiveDetail] {
@@ -297,6 +318,8 @@ final class AppStore {
         do {
             let snapshot = try await macPlaybackClient.syncSnapshot()
             guard await local.snapshotHasPortableData(snapshot) else { return }
+            // The fetch takes a while; anything added meanwhile must survive.
+            guard await local.isFreshInstall else { return }
             try await local.applySyncSnapshot(snapshot)
             if let client { try await refreshAll(client) }
             print("GATE phone_bootstrap_from_mac rows=available")
@@ -373,14 +396,12 @@ final class AppStore {
         cloudSyncInFlight = true
         defer { cloudSyncInFlight = false }
         do {
-            let local = try await client.syncSnapshot()
             #if os(macOS)
             let isMac = true
             #else
             let isMac = false
             #endif
-            if let replacement = try await CloudAccount.shared.synchronize(localSnapshot: local, isMac: isMac) {
-                try await client.applySyncSnapshot(replacement)
+            if try await CloudAccount.shared.synchronize(using: client, isMac: isMac) {
                 try await refreshAll(client)
             }
         } catch {
@@ -431,8 +452,9 @@ final class AppStore {
 
     // MARK: - Intents (thin passthroughs to Python)
 
-    func rate(ostID: Int, raterID: Int, score: Double?) async {
-        guard let client else { return }
+    @discardableResult
+    func rate(ostID: Int, raterID: Int, score: Double?) async -> Bool {
+        guard let client else { return false }
         // Optimistic: reflect the tap immediately so the digit highlights without
         // waiting on the /ws round-trip (and works even while the socket is down).
         let previous = scores[ostID]?[raterID]
@@ -451,7 +473,9 @@ final class AppStore {
             // Server rejected the write — roll the optimistic change back and surface it.
             setLocalScore(ostID: ostID, raterID: raterID, score: previous)
             reportError("Couldn't save rating (\(error.localizedDescription)). Reverted.")
+            return false
         }
+        return true
     }
 
     private func reportError(_ message: String) {
@@ -473,6 +497,22 @@ final class AppStore {
     }
 
     func play(ostID: Int) async {
+        #if os(macOS)
+        if let entry = leaderboard.first(where: { $0.ost.id == ostID }),
+           let localURL = ConvertedMediaLibrary.url(for: ostID,
+                                                    title: entry.ost.title,
+                                                    source: entry.ost.source) {
+            // A paused backend session is still open; stop it too, or its events are ignored while it lingers.
+            let wasStreaming = !hasLocalConvertedPlayback && [.playing, .paused, .resolving].contains(playback?.status)
+            hasLocalConvertedPlayback = true
+            let state = PlaybackState(status: .playing, ostId: ostID,
+                                      streamUrl: localURL.absoluteString, watchUrl: nil, position: 0)
+            playback = state
+            player.apply(state)
+            if wasStreaming { _ = try? await client?.stop() }
+            return
+        }
+        #endif
         #if os(iOS)
         // Resolve on the phone first. If its local extractor cannot handle a
         // result, the optional Mac service remains a compatibility fallback.
@@ -507,6 +547,7 @@ final class AppStore {
         }
         #else
         guard let client else { return }
+        hasLocalConvertedPlayback = false
         do {
             let state = try await client.play(ostID: ostID)
             playback = state
@@ -540,6 +581,16 @@ final class AppStore {
     #endif
 
     func pause() async {
+        #if os(macOS)
+        if hasLocalConvertedPlayback, let current = playback {
+            let state = PlaybackState(status: .paused, ostId: current.ostId,
+                                      streamUrl: current.streamUrl, watchUrl: current.watchUrl,
+                                      position: player.position)
+            playback = state
+            player.apply(state)
+            return
+        }
+        #endif
         #if os(iOS)
         if playbackUsesMacService, let macPlaybackClient, let state = try? await macPlaybackClient.pause() {
             playback = state; player.apply(state); return
@@ -554,6 +605,17 @@ final class AppStore {
     }
 
     func stop() async {
+        #if os(macOS)
+        if hasLocalConvertedPlayback, let current = playback {
+            let state = PlaybackState(status: .stopped, ostId: current.ostId,
+                                      streamUrl: current.streamUrl, watchUrl: current.watchUrl,
+                                      position: player.position)
+            playback = state
+            player.apply(state)
+            hasLocalConvertedPlayback = false
+            return
+        }
+        #endif
         #if os(iOS)
         if playbackUsesMacService, let macPlaybackClient, let state = try? await macPlaybackClient.stop() {
             playbackUsesMacService = false
@@ -571,6 +633,9 @@ final class AppStore {
 
     func seek(to seconds: Double) async {
         player.seek(to: seconds)
+        #if os(macOS)
+        if hasLocalConvertedPlayback { return }
+        #endif
         #if os(iOS)
         if playbackUsesMacService, let macPlaybackClient, let state = try? await macPlaybackClient.seek(position: seconds) { playback = state; return }
         #endif
@@ -689,6 +754,25 @@ final class AppStore {
         }
     }
 
+    func importCollectorBatch(_ request: CollectorBatchRequest) async throws -> CollectorBatchResponse {
+        guard let client else { throw BackupError.notReady }
+        let result = try await client.importCollectorBatch(request)
+        await resync(); scheduleCloudSync()
+        return result
+    }
+    func rollbackCollectorBatch(_ importID: String) async throws {
+        guard let client else { throw BackupError.notReady }
+        try await client.rollbackCollectorBatch(importID)
+        await resync(); scheduleCloudSync()
+    }
+
+    func updateInstagramIdentity(personID: Int, username: String?, aliases: [String]) async throws {
+        guard let client else { throw BackupError.notReady }
+        let updated = try await client.updateInstagramIdentity(personID: personID, username: username, aliases: aliases)
+        if let index = people.firstIndex(where: { $0.id == personID }) { people[index] = updated }
+        // Private usernames stay local and are deliberately excluded from cloud sync.
+    }
+
     func deletePerson(id: Int) async {
         guard let client else { return }
         // Local state only changes on a confirmed delete: dropping the person
@@ -712,6 +796,8 @@ final class AppStore {
     @discardableResult
     func deleteOst(id: Int) async -> Bool {
         guard let client else { return false }
+        // Read before deleting: a /ws push can drop the card mid-request.
+        let doomed = leaderboard.first { $0.ost.id == id }?.ost
         // Same confirmed-delete-only rule as deletePerson: dropping the card
         // before the server agrees leaves a ghost row that resurrects on resync.
         do {
@@ -728,6 +814,11 @@ final class AppStore {
             playback = nil
             player.reset()
         }
+        #if os(macOS)
+        if let doomed, !ConvertedMediaLibrary.remove(ostID: id, title: doomed.title, source: doomed.source) {
+            reportError("The OST was deleted, but its converted video could not be moved to the Trash.")
+        }
+        #endif
         // Don't mutate leaderboard/scores here — DetailView is likely still open
         // and re-renders off `entry` immediately, which would flash
         // ContentUnavailableView during this round-trip. Resync (or the
@@ -735,6 +826,12 @@ final class AppStore {
         Task { await resync() }
         return true
     }
+
+    #if os(macOS)
+    func registerConvertedMedia(_ url: URL, for ost: Ost) {
+        ConvertedMediaLibrary.register(url, for: ost.id, title: ost.title, source: ost.source)
+    }
+    #endif
 
     func searchCatalog(_ query: String) async throws -> [CatalogTrack] {
         let local = localCatalogMatches(query)
@@ -1077,6 +1174,16 @@ final class AppStore {
     }
 
     @discardableResult
+    func setDemoRanking(label: String, demo: Bool) async -> Bool {
+        guard let client else { return false }
+        do { try await client.setHistoryDemo(label: label, demo: demo) }
+        catch { reportError("Couldn't update that ranking (\(error.localizedDescription))."); return false }
+        await refreshHistory()
+        scheduleCloudSync()
+        return true
+    }
+
+    @discardableResult
     func renameHistoryLabel(from oldLabel: String, to newLabel: String) async -> Bool {
         guard let client else { return false }
         do { try await client.renameHistoryLabel(from: oldLabel, to: newLabel) }
@@ -1114,6 +1221,9 @@ final class AppStore {
     private func apply(_ event: WSEvent) {
         switch event {
         case .playbackState(let state):
+            #if os(macOS)
+            if hasLocalConvertedPlayback { break }
+            #endif
             playback = state
             #if os(iOS)
             updatePhoneNowPlaying(for: state)

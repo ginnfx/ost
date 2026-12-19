@@ -3,8 +3,8 @@
 Not three parallel audio streams — a *resolution* pipeline (Spotify's API can't
 legally hand us a raw stream, so it contributes metadata only):
 
-1. If a cached watch URL or a YouTube ``external_link`` exists, try yt-dlp
-   extraction on it directly.
+1. If a YouTube ``external_link`` or a cached watch URL exists, try yt-dlp
+   extraction on it directly (the user's own link first).
 2. Otherwise (or when that extraction fails), fan out a **parallel search**
    for a candidate YouTube page — this is the only concurrent step:
    * YouTube search (``ytsearch`` via yt-dlp, no API key needed),
@@ -220,10 +220,10 @@ def resolve_playback(
     """Run the full pipeline. Blocking (seconds) — call from a worker thread."""
     started = time.monotonic()
 
-    # Stage 1: direct extraction from what we already trust.
-    direct_candidates = [cached_watch_url]
-    if external_link and is_youtube_url(external_link):
-        direct_candidates.append(external_link)
+    # Stage 1: direct extraction from what we already trust. The user's link
+    # outranks the cache so a correction takes effect. The cache is only ever
+    # a YouTube page; anything else (it also arrives through sync) is ignored.
+    direct_candidates = [url for url in (external_link, cached_watch_url) if is_youtube_url(url)]
     # The cached page and the submitted page are often the same YouTube URL.
     # Avoid repeating a slow yt-dlp extraction against the identical link.
     for candidate in dict.fromkeys(direct_candidates):
@@ -245,7 +245,7 @@ def resolve_playback(
         logger.info("extraction failed for search winner %s", winner)
 
     # Stage 3: nothing playable — browser fallback with the best link we have.
-    fallback = winner or external_link or cached_watch_url
+    fallback = winner or external_link or (cached_watch_url if is_youtube_url(cached_watch_url) else None)
     logger.info(
         "pipeline exhausted in %.2fs — falling back to browser (%s)",
         time.monotonic() - started,

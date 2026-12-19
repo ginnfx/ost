@@ -198,76 +198,28 @@ final class CloudAccount {
 
     /// Synchronize the portable SQLite snapshot through the private row owned
     /// by the current Supabase user. The local database remains usable offline.
-    func synchronize(localSnapshot: Data, isMac: Bool) async throws -> Data? {
+    /// Returns true when the local library was replaced.
+    func synchronize(using backend: any OSTBackend, isMac: Bool) async throws -> Bool {
         let session: Session
         do {
             session = try await client.auth.session
         } catch {
             syncStatus = "Sign in to enable cloud sync."
-            return nil
+            return false
         }
-
-        let remote = try await fetchCloudState(accessToken: session.accessToken)
-        let defaults = UserDefaults.standard
-        let base = defaults.data(forKey: "ost.cloud.lastSnapshot")
-        let baseRevision = defaults.object(forKey: "ost.cloud.revision") as? Int64
-
-        guard let remote else {
-            guard isMac else {
-                syncStatus = "Open OSTTracker on your Mac while signed in to seed your existing data first."
-                return nil
-            }
-            let revision = try await saveCloudState(localSnapshot, expectedRevision: nil, accessToken: session.accessToken)
-            remember(localSnapshot, revision: revision)
-            syncStatus = "Cloud copy created from this Mac."
-            return nil
-        }
-
-        guard let base else {
-            if containsPortableChanges(localSnapshot) {
-                // A new/offline iPhone may have local edits before the Mac
-                // creates its first cloud row. Merge them by stable IDs so a
-                // first pull cannot erase those edits.
-                let empty = try emptySnapshot()
-                let merged = try mergeSnapshots(base: empty, local: localSnapshot, remote: remote.payload)
-                let revision = try await saveCloudState(merged, expectedRevision: remote.revision, accessToken: session.accessToken)
-                remember(merged, revision: revision)
-                syncStatus = "Merged offline changes into the cloud."
-                return merged
-            }
-            remember(remote.payload, revision: remote.revision)
-            syncStatus = "Loaded cloud data."
-            return remote.payload
-        }
-
-        let localChanged = !sameSnapshot(localSnapshot, base)
-        let remoteChanged = !sameSnapshot(remote.payload, base)
-        if !localChanged && !remoteChanged {
-            syncStatus = "Synced • just now"
-            return nil
-        }
-        if !localChanged {
-            remember(remote.payload, revision: remote.revision)
-            syncStatus = "Downloaded changes from your other device."
-            return remote.payload
-        }
-        if !remoteChanged {
-            let revision = try await saveCloudState(localSnapshot, expectedRevision: remote.revision, accessToken: session.accessToken)
-            remember(localSnapshot, revision: revision)
-            syncStatus = "Uploaded changes to the cloud."
-            return nil
-        }
-
-        let merged = try mergeSnapshots(base: base, local: localSnapshot, remote: remote.payload)
-        let revision = try await saveCloudState(merged, expectedRevision: remote.revision, accessToken: session.accessToken)
-        remember(merged, revision: revision)
-        syncStatus = "Merged changes from both devices."
-        return merged
-    }
-
-    private struct CloudDocument {
-        let revision: Int64
-        let payload: Data
+        let token = session.accessToken
+        let engine = CloudSyncEngine(
+            userID: session.user.id.uuidString.lowercased(),
+            isMac: isMac,
+            bases: CloudSyncBaseStore(defaults: .standard),
+            fetch: { try await self.fetchCloudState(accessToken: token) },
+            upload: { try await self.saveCloudState($0, expectedRevision: $1, accessToken: token) },
+            snapshot: { try await backend.syncSnapshot() },
+            apply: { try await backend.applySyncSnapshot($0) }
+        )
+        let outcome = try await engine.run()
+        syncStatus = outcome.status
+        return outcome.changedLocal
     }
 
     private func fetchCloudState(accessToken: String) async throws -> CloudDocument? {
@@ -312,75 +264,6 @@ final class CloudAccount {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw NSError(domain: "OSTTrackerCloudSync", code: code, userInfo: [NSLocalizedDescriptionKey: detail ?? "Cloud sync failed (HTTP \(code))."])
         }
-    }
-
-    private func remember(_ snapshot: Data, revision: Int64) {
-        UserDefaults.standard.set(snapshot, forKey: "ost.cloud.lastSnapshot")
-        UserDefaults.standard.set(revision, forKey: "ost.cloud.revision")
-    }
-
-    private func sameSnapshot(_ lhs: Data, _ rhs: Data) -> Bool {
-        func canonical(_ data: Data) -> Data? {
-            guard let value = try? JSONSerialization.jsonObject(with: data) else { return nil }
-            return try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        }
-        return canonical(lhs) == canonical(rhs)
-    }
-
-    private func containsPortableChanges(_ snapshot: Data) -> Bool {
-        guard let value = try? JSONSerialization.jsonObject(with: snapshot) as? [String: Any],
-              let tables = value["tables"] as? [String: [[String: Any]]] else { return false }
-        return tables.values.contains { !$0.isEmpty }
-    }
-
-    private func emptySnapshot() throws -> Data {
-        let names = ["people", "osts", "ratings", "notes", "ost_history", "app_settings", "retired_rounds"]
-        return try JSONSerialization.data(withJSONObject: [
-            "version": 1,
-            "tables": Dictionary(uniqueKeysWithValues: names.map { ($0, [[String: Any]]()) }),
-        ], options: [.sortedKeys])
-    }
-
-    /// Three-way, row-level merge. The common last-synced snapshot distinguishes
-    /// a change from a device that simply has an older copy; CAS still guards
-    /// the final write against another update arriving during the merge.
-    private func mergeSnapshots(base: Data, local: Data, remote: Data) throws -> Data {
-        let tableNames = ["people", "osts", "ratings", "notes", "ost_history", "app_settings", "retired_rounds"]
-        func object(_ data: Data) throws -> [String: Any] {
-            try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-        }
-        let b = try object(base), l = try object(local), r = try object(remote)
-        let bt = b["tables"] as? [String: [[String: Any]]] ?? [:]
-        let lt = l["tables"] as? [String: [[String: Any]]] ?? [:]
-        let rt = r["tables"] as? [String: [[String: Any]]] ?? [:]
-        let keys: [String: String] = ["people": "id", "osts": "id", "ratings": "id", "notes": "id", "ost_history": "id", "app_settings": "key", "retired_rounds": "id"]
-        func indexed(_ rows: [[String: Any]], key: String) -> [String: [String: Any]] {
-            Dictionary(rows.compactMap { row in row[key].map { (String(describing: $0), row) } }, uniquingKeysWith: { _, newest in newest })
-        }
-        func equal(_ lhs: [String: Any]?, _ rhs: [String: Any]?) -> Bool {
-            switch (lhs, rhs) {
-            case (nil, nil): return true
-            case let (a?, b?): return NSDictionary(dictionary: a).isEqual(to: b)
-            default: return false
-            }
-        }
-        var tables: [String: [[String: Any]]] = [:]
-        for table in tableNames {
-            let key = keys[table]!
-            let bm = indexed(bt[table] ?? [], key: key)
-            let lm = indexed(lt[table] ?? [], key: key)
-            let rm = indexed(rt[table] ?? [], key: key)
-            var result: [[String: Any]] = []
-            for rowKey in Set(bm.keys).union(lm.keys).union(rm.keys) {
-                let baseRow = bm[rowKey], localRow = lm[rowKey], remoteRow = rm[rowKey]
-                let localChanged = !equal(localRow, baseRow)
-                let remoteChanged = !equal(remoteRow, baseRow)
-                let chosen = localChanged && !remoteChanged ? localRow : remoteRow
-                if let chosen { result.append(chosen) }
-            }
-            tables[table] = result.sorted { String(describing: $0[key] ?? "") < String(describing: $1[key] ?? "") }
-        }
-        return try JSONSerialization.data(withJSONObject: ["version": 1, "tables": tables], options: [.sortedKeys])
     }
 }
 

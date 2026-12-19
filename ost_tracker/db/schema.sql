@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS ost_history (
     source     TEXT,
     batch_label TEXT,                             -- which past ranking this came from (free text)
     sender     TEXT,                               -- who submitted it (free text, not a people(id) FK)
+    rank       INTEGER,
+    score      REAL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -82,3 +84,38 @@ CREATE INDEX IF NOT EXISTS idx_history_title ON ost_history(title COLLATE NOCASE
 CREATE INDEX IF NOT EXISTS idx_ratings_ost   ON ratings(ost_id);
 CREATE INDEX IF NOT EXISTS idx_ratings_rater ON ratings(rater_id);
 CREATE INDEX IF NOT EXISTS idx_osts_submitter ON osts(submitter_id);
+
+-- Local-only undo journal for approved Collector imports. Not part of cloud sync.
+CREATE TABLE IF NOT EXISTS collector_imports (
+    import_id TEXT PRIMARY KEY,
+    ranking TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    original_values TEXT NOT NULL,
+    rolled_back INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Instagram identities of deleted people, so a restored round can bring them
+-- back (see db/person_identity.py). Local only: not part of cloud sync.
+CREATE TABLE IF NOT EXISTS removed_identities (
+    name               TEXT PRIMARY KEY,
+    instagram_username TEXT,
+    instagram_aliases  TEXT NOT NULL DEFAULT '[]'
+);
+
+-- Highest id ever used per table, so a deleted or retired id is never handed
+-- out again (see db/id_floors.py).
+CREATE TABLE IF NOT EXISTS id_floors (
+    table_name TEXT PRIMARY KEY,
+    last_id    INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS osts_id_floor AFTER INSERT ON osts BEGIN
+    INSERT INTO id_floors (table_name, last_id) VALUES ('osts', NEW.id)
+    ON CONFLICT(table_name) DO UPDATE SET last_id = max(last_id, excluded.last_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS people_id_floor AFTER INSERT ON people BEGIN
+    INSERT INTO id_floors (table_name, last_id) VALUES ('people', NEW.id)
+    ON CONFLICT(table_name) DO UPDATE SET last_id = max(last_id, excluded.last_id);
+END;

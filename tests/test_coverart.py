@@ -8,7 +8,7 @@ import io
 import httpx
 from PIL import Image
 
-from ost_tracker.services import coverart
+from ost_tracker.services import coverart, safe_fetch
 from ost_tracker.services.coverart import CoverSource
 
 
@@ -142,7 +142,10 @@ def test_import_cover_from_file(fresh_db, tmp_path):
         assert img.size == (coverart.COVER_STORE_SIZE, coverart.COVER_STORE_SIZE)
 
 
-def test_import_cover_from_url(fresh_db):
+def test_import_cover_from_url(fresh_db, monkeypatch):
+    # The URL must resolve to a public address; "x" resolves to nothing.
+    monkeypatch.setattr(safe_fetch, "_resolve_addresses", lambda host, port: ["93.184.216.34"])
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=_png_bytes((0, 128, 0)))
 

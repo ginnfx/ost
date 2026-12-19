@@ -6,8 +6,9 @@ import json
 from datetime import datetime, timezone
 
 from ost_tracker.db.connection import get_db
-from ost_tracker.db import settings_repo
+from ost_tracker.db import demo_batches, round_payload, settings_repo
 from ost_tracker.db.ost_repo import CURRENT_RANKING_LABEL, current_ranking_label
+from ost_tracker.db.round_people import current_people, restore_people
 
 ROUND_SETTING_KEYS = (
     "reveal_unlocked", "batch_assignment", "batch_pins", "batch_count",
@@ -38,6 +39,7 @@ def start_round(name: str) -> dict:
             "SELECT 1 FROM ost_history WHERE LOWER(TRIM(batch_label)) = LOWER(?) LIMIT 1", (name,)
         ).fetchone():
             raise ValueError("A history ranking already has that name.")
+        demo_batches.clear(conn, name)  # a leftover mark is not this ranking's
         conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (settings_repo.ACTIVE_ROUND_NAME, name),
@@ -129,9 +131,11 @@ def retire_round() -> dict:
                     (ost["title"], ost["source"], label, sender[0] if sender else None),
                 )
                 created_history.append(cur.lastrowid)
-        payload = json.dumps({"osts": osts, "ratings": ratings, "settings": settings,
-                              "changed_history": changed_history, "created_history": created_history},
-                             default=str)
+        demo_batches.relabel(conn, [active_label], label)
+        snapshot = {"osts": osts, "ratings": ratings, "settings": settings,
+                    "changed_history": changed_history, "created_history": created_history}
+        snapshot["people"] = current_people(conn, round_payload.people_ids(snapshot))
+        payload = json.dumps(snapshot, default=str)
         cur = conn.execute("INSERT INTO retired_rounds (ost_count, payload, name) VALUES (?,?,?)", (len(osts), payload, label))
         conn.execute("DELETE FROM osts")  # ratings cascade; people and notes remain
         conn.executemany("DELETE FROM app_settings WHERE key = ?", [(key,) for key in ROUND_SETTING_KEYS])
@@ -158,6 +162,7 @@ def rename_history_label(old_label: str, new_label: str) -> dict:
             raise ValueError("Another history ranking already has that name.")
         ids = {row["id"] for row in rows}
         conn.execute("UPDATE ost_history SET batch_label = ? WHERE batch_label = ?", (new_label, old_label))
+        demo_batches.relabel(conn, [old_label], new_label)
         active_name = conn.execute("SELECT value FROM app_settings WHERE key = ?", (settings_repo.ACTIVE_ROUND_NAME,)).fetchone()
         if active_name and active_name[0] == old_label:
             conn.execute("UPDATE app_settings SET value = ? WHERE key = ?", (new_label, settings_repo.ACTIVE_ROUND_NAME))
@@ -171,6 +176,32 @@ def rename_history_label(old_label: str, new_label: str) -> dict:
                 conn.execute("UPDATE retired_rounds SET name = ?, payload = ? WHERE id = ?",
                              (new_label, json.dumps(payload), archive["id"]))
         return {"label": new_label, "count": len(rows)}
+
+
+def _restore_rows(conn, payload: dict, ost_columns: tuple, rating_columns: tuple) -> None:
+    """Re-insert a snapshot's OSTs and ratings, recreating deleted people."""
+    people = restore_people(conn, payload)
+    osts = [{**ost, "submitter_id": people.get(ost.get("submitter_id"))} for ost in payload["osts"]]
+    # Two old ids can resolve to one person; the first score for an OST wins.
+    ratings = {}
+    for rating in payload["ratings"]:
+        rater_id = people.get(rating.get("rater_id"))
+        ratings.setdefault((rating.get("ost_id"), rater_id), {**rating, "rater_id": rater_id})
+    for table, columns, rows in (("osts", ost_columns, osts), ("ratings", rating_columns, ratings.values())):
+        statement = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
+        for row in rows:
+            conn.execute(statement, tuple(row.get(key) for key in columns))
+
+
+def _relabel_history(conn, history_ids: list, label: str) -> None:
+    """Move a restored round's history rows, and any demo mark, to ``label``."""
+    old_labels = set()
+    for history_id in history_ids:
+        row = conn.execute("SELECT batch_label FROM ost_history WHERE id = ?", (history_id,)).fetchone()
+        if row and row[0]:
+            old_labels.add(row[0])
+        conn.execute("UPDATE ost_history SET batch_label = ? WHERE id = ?", (label, history_id))
+    demo_batches.relabel(conn, old_labels, label)
 
 
 def restore_round(round_id: int) -> dict:
@@ -189,24 +220,11 @@ def restore_round(round_id: int) -> dict:
         ost_columns = ("id", "title", "source", "submitter_id", "cover_image_path", "cover_accent_hex",
                        "external_link", "playback_watch_url", "created_at")
         rating_columns = ("id", "ost_id", "rater_id", "score", "updated_at")
-        for ost in payload["osts"]:
-            conn.execute(
-                f"INSERT INTO osts ({','.join(ost_columns)}) VALUES ({','.join('?' for _ in ost_columns)})",
-                tuple(ost.get(key) for key in ost_columns),
-            )
-        for rating in payload["ratings"]:
-            conn.execute(
-                f"INSERT INTO ratings ({','.join(rating_columns)}) VALUES ({','.join('?' for _ in rating_columns)})",
-                tuple(rating.get(key) for key in rating_columns),
-            )
+        _restore_rows(conn, payload, ost_columns, rating_columns)
         conn.executemany("DELETE FROM app_settings WHERE key = ?", [(key,) for key in ROUND_SETTING_KEYS])
         for setting in payload["settings"]:
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (setting["key"], setting["value"]))
         conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, 'active')", (settings_repo.ROUND_STATE,))
-        for history_id in payload["changed_history"]:
-            conn.execute("UPDATE ost_history SET batch_label = ? WHERE id = ?",
-                         (restore_name, history_id))
-        for history_id in payload["created_history"]:
-            conn.execute("UPDATE ost_history SET batch_label = ? WHERE id = ?", (restore_name, history_id))
+        _relabel_history(conn, payload["changed_history"] + payload["created_history"], restore_name)
         conn.execute("UPDATE retired_rounds SET restored_at = CURRENT_TIMESTAMP WHERE id = ?", (round_id,))
         return {"id": round_id, "ost_count": row["ost_count"]}

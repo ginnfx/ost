@@ -79,6 +79,18 @@ public sealed class NowPlayingBar : Grid
 
         if (AppServices.Events != null)
             AppServices.Events.EventReceived += OnEvent;
+        PlaybackService.Instance.PlaybackError += OnPlaybackError;
+    }
+
+    /// <summary>Browser fallback for a stream MediaPlayer cannot play.</summary>
+    private void OnPlaybackError(string url)
+    {
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            _status.Text = "stream failed, opening the browser";
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+                await Windows.System.Launcher.LaunchUriAsync(uri);
+        });
     }
 
     private bool _playing;
@@ -112,23 +124,22 @@ public sealed class NowPlayingBar : Grid
             string? streamUrl = streamEl.ValueKind == JsonValueKind.String ? streamEl.GetString() : null;
             if (payload.TryGetProperty("ost_id", out var ostId) && ostId.ValueKind == JsonValueKind.Number)
                 _currentOstId = ostId.GetInt32();
-            // Local-sink control follows the canonical sidecar state: a new
-            // stream starts playback; the same stream after a resume keeps
-            // the local position instead of restarting.
-            if (_playing && !string.IsNullOrEmpty(streamUrl))
+            // Local-sink control follows the canonical sidecar state. Play
+            // resumes the same stream and starts a new one; a new resolve or a
+            // stop drops the old player, so a failed one is never "resumed".
+            string? state = status.ValueKind == JsonValueKind.String ? status.GetString() : null;
+            if (state is "idle" or "resolving" or "stopped")
             {
-                if (streamUrl != _localStreamUrl)
-                {
-                    _localStreamUrl = streamUrl;
-                    PlaybackService.Instance.Play(streamUrl, payload.TryGetProperty("watch_url", out var watch) && watch.ValueKind == JsonValueKind.String ? watch.GetString() : null);
-                }
-                else
-                {
-                    PlaybackService.Instance.Resume();
-                }
+                PlaybackService.Instance.Stop();
+            }
+            else if (state == "paused")
+            {
+                PlaybackService.Instance.Pause();
+            }
+            else if (_playing && !string.IsNullOrEmpty(streamUrl))
+            {
+                PlaybackService.Instance.Play(streamUrl, payload.TryGetProperty("watch_url", out var watch) && watch.ValueKind == JsonValueKind.String ? watch.GetString() : null);
             }
         });
     }
-
-    private string? _localStreamUrl;
 }

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
 from ost_tracker.config import database_path
+from ost_tracker.db.id_floors import reserve_known_ids
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
@@ -42,6 +43,10 @@ def _convert_timestamp(value: bytes) -> datetime | str:
 sqlite3.register_converter("TIMESTAMP", _convert_timestamp)
 
 
+def _unicode_lower(value):
+    return value.lower() if isinstance(value, str) else value
+
+
 class Database:
     """Thin, thread-safe wrapper around a single SQLite connection."""
 
@@ -54,6 +59,9 @@ class Database:
             detect_types=sqlite3.PARSE_DECLTYPES,
         )
         self._conn.row_factory = sqlite3.Row
+        # SQLite's built-in LOWER only folds ASCII; Python callers normalise with
+        # str.lower(), so "Électro" would never match "électro". Override it.
+        self._conn.create_function("lower", 1, _unicode_lower, deterministic=True)
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
@@ -68,6 +76,7 @@ class Database:
         with self._lock:
             self._conn.executescript(sql)
             self._apply_column_migrations()
+            reserve_known_ids(self._conn, self._path.parent / "covers")
             self._conn.commit()
 
     def _apply_column_migrations(self) -> None:
@@ -76,10 +85,15 @@ class Database:
         column was introduced needs an explicit ALTER on open. Idempotent:
         each ALTER runs only while its column is missing."""
         added_columns = [
+            ("ratings", "edit_revision", "TEXT NOT NULL DEFAULT ''"),
+            ("people", "instagram_username", "TEXT"),
+            ("people", "instagram_aliases", "TEXT NOT NULL DEFAULT '[]'"),
             ("osts", "cover_accent_hex", "TEXT"),
             ("osts", "playback_watch_url", "TEXT"),
             ("ost_history", "batch_label", "TEXT"),
             ("ost_history", "sender", "TEXT"),
+            ("ost_history", "rank", "INTEGER"),
+            ("ost_history", "score", "REAL"),
             ("retired_rounds", "name", "TEXT"),
             ("notes", "source", "TEXT"),
             ("notes", "artist", "TEXT"),
@@ -91,6 +105,13 @@ class Database:
             }
             if column not in existing:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+        self._conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS rating_revision_insert AFTER INSERT ON ratings
+            BEGIN UPDATE ratings SET edit_revision=lower(hex(randomblob(16))) WHERE id=NEW.id; END;
+            CREATE TRIGGER IF NOT EXISTS rating_revision_update AFTER UPDATE OF score ON ratings
+            BEGIN UPDATE ratings SET edit_revision=lower(hex(randomblob(16))) WHERE id=NEW.id; END;
+        """)
 
     # --- read helpers ---------------------------------------------------
 

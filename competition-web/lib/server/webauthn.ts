@@ -5,6 +5,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+import { isIP } from "node:net";
 
 export type Ceremony = {
   purpose:
@@ -121,12 +122,22 @@ export function opaqueToken(): string {
 export function sha256(value: string): Buffer {
   return createHash("sha256").update(value).digest();
 }
+/**
+ * Address used to bucket rate limits. A client can prepend anything to
+ * X-Forwarded-For, so only entries appended by trusted proxies are read,
+ * counting from the right. Set TRUSTED_PROXY_HOPS when more than one proxy
+ * sits in front of the app.
+ */
 export function clientAddress(request: Request): string {
-  const forwarded = request.headers
-    .get("x-forwarded-for")
-    ?.split(",")[0]
-    ?.trim();
-  return forwarded || "unknown";
+  const platform = process.env.VERCEL
+    ? request.headers.get("x-vercel-forwarded-for")
+    : null;
+  const chain = (platform ?? request.headers.get("x-forwarded-for") ?? "")
+    .split(",")
+    .map((entry) => entry.trim());
+  const hops = Math.max(1, Number(process.env.TRUSTED_PROXY_HOPS) || 1);
+  const address = chain.at(platform ? -1 : -hops);
+  return address && isIP(address) ? address : "unknown";
 }
 function challengeSecret(): string {
   const value = required("WEBAUTHN_CHALLENGE_SECRET");

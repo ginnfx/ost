@@ -13,12 +13,13 @@ import sqlite3
 from typing import Optional
 
 from ost_tracker.db.connection import get_db
+from ost_tracker.db.demo_batches import demo_labels
 from ost_tracker.db.models import HistoryEntry
 
-_SELECT_ENTRY = "SELECT id, title, source, batch_label, sender, created_at FROM ost_history"
+_SELECT_ENTRY = "SELECT id, title, source, batch_label, sender, created_at, rank, score FROM ost_history"
 
 
-def _row_to_entry(row: sqlite3.Row) -> HistoryEntry:
+def _row_to_entry(row: sqlite3.Row, demos: set[str]) -> HistoryEntry:
     return HistoryEntry(
         id=row["id"],
         title=row["title"],
@@ -26,17 +27,30 @@ def _row_to_entry(row: sqlite3.Row) -> HistoryEntry:
         batch_label=row["batch_label"],
         sender=row["sender"],
         created_at=row["created_at"],
+        rank=row["rank"], score=row["score"],
+        demo=(row["batch_label"] or "").strip() in demos,
     )
+
+
+def _to_entries(rows: list[sqlite3.Row]) -> list[HistoryEntry]:
+    demos = demo_labels()
+    return [_row_to_entry(r, demos) for r in rows]
 
 
 def list_history() -> list[HistoryEntry]:
     rows = get_db().query(f"{_SELECT_ENTRY} ORDER BY title COLLATE NOCASE")
-    return [_row_to_entry(r) for r in rows]
+    return _to_entries(rows)
+
+
+def counted_entries(writing_label: Optional[str] = None) -> list[HistoryEntry]:
+    """History that counts as already used: demo rankings do not, except the
+    one being written to (so it is not filled twice)."""
+    return [e for e in list_history() if not e.demo or e.batch_label == writing_label]
 
 
 def get_entry(entry_id: int) -> Optional[HistoryEntry]:
     row = get_db().query_one(f"{_SELECT_ENTRY} WHERE id = ?", (entry_id,))
-    return _row_to_entry(row) if row else None
+    return _to_entries([row])[0] if row else None
 
 
 def add_entry(
@@ -108,7 +122,7 @@ def import_competition_history(source_id: str, name: str, entries: list[dict]) -
         ).rowcount
         if not inserted:
             return {"imported": False, "added": 0}
-        existing = list_history()
+        existing = counted_entries(label)
         existing_index: dict = {}
         for entry in existing:
             existing_index.setdefault(_norm(entry.title), []).append(entry)
@@ -150,12 +164,16 @@ def entry_matches(entry: HistoryEntry, title: str, source: Optional[str]) -> boo
     return entry_source == "" or incoming_source == "" or entry_source == incoming_source
 
 
-def find_matches(title: str, source: Optional[str] = None) -> list[HistoryEntry]:
+def find_matches(
+    title: str, source: Optional[str] = None, include_demo: bool = False
+) -> list[HistoryEntry]:
     """Return history entries that match ``title`` (case/whitespace-insensitive)
     and, unless either side's source is unknown, ``source`` too — see
     ``entry_matches``. Empty list for blank input. Used to reject a repeat
     OST. ``source`` defaults to None, i.e. "any source", for callers that
-    only care about the title (e.g. debugging/parity checks)."""
+    only care about the title (e.g. debugging/parity checks).
+
+    Demo rankings are left out unless ``include_demo``."""
     norm_title = _norm(title)
     if not norm_title:
         return []
@@ -165,4 +183,4 @@ def find_matches(title: str, source: Optional[str] = None) -> list[HistoryEntry]
         "AND (? = '' OR COALESCE(LOWER(TRIM(source)), '') = '' OR LOWER(TRIM(source)) = ?)",
         (norm_title, norm_source, norm_source),
     )
-    return [_row_to_entry(r) for r in rows]
+    return [e for e in _to_entries(rows) if include_demo or not e.demo]

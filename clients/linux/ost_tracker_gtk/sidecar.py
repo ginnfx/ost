@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import os
+import queue
 import signal
 import subprocess
 import sys
-import time
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -72,22 +73,30 @@ class Sidecar:
             cwd=self._config.working_dir,
             env=env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=None,  # inherited: an unread pipe fills up and wedges the sidecar
             start_new_session=True,  # own process group → killpg teardown
         )
-        assert self._proc.stdout is not None
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            line = self._proc.stdout.readline()
-            if not line:
-                if self._proc.poll() is not None:
-                    raise RuntimeError(f"sidecar exited before handshake (code {self._proc.returncode})")
-                continue
-            text = line.decode(errors="replace").strip()
-            if text.startswith("OSTTRACKER_READY"):
-                self.port, self.token = _parse_handshake(text)
-                return self.port, self.token
-        raise TimeoutError("sidecar handshake timed out")
+        lines: queue.Queue = queue.Queue(maxsize=1)
+        threading.Thread(target=_drain_stdout, args=(self._proc.stdout, lines), daemon=True).start()
+        try:
+            text = lines.get(timeout=timeout)
+        except queue.Empty:
+            self.stop()
+            raise TimeoutError("sidecar handshake timed out") from None
+        if text is None:
+            proc = self._proc
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self.stop()
+            raise RuntimeError(f"sidecar exited before handshake (code {proc.returncode})")
+        try:
+            self.port, self.token = _parse_handshake(text)
+        except ValueError:
+            self.stop()
+            raise
+        return self.port, self.token
 
     def stop(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
@@ -105,6 +114,20 @@ class Sidecar:
                 pass
             self._proc.wait(timeout=2.0)
         self._proc = None
+
+
+def _drain_stdout(stream, handshake: queue.Queue) -> None:
+    """Report the handshake line (None if stdout closes first), then keep
+    reading for the life of the process so the pipe never fills."""
+    found = False
+    with stream:
+        for line in iter(stream.readline, b""):
+            text = line.decode(errors="replace").strip()
+            if not found and text.startswith("OSTTRACKER_READY"):
+                found = True
+                handshake.put(text)
+    if not found:
+        handshake.put(None)
 
 
 def _parse_handshake(line: str) -> tuple[int, str]:

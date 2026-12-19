@@ -25,6 +25,16 @@ function databasePool(): Pool {
 export class SignInRequired extends Error {}
 export class SafeDatabaseError extends Error {}
 export class StaleRatingError extends Error {}
+export class HostAccessDenied extends Error {}
+
+export type RateLimit = {
+  action: "invite" | "login" | "recovery" | "rating" | "upload" | "search";
+  subject: Buffer;
+  limit: number;
+  windowSeconds: number;
+};
+/** For signed-in callers, whose subject depends on the verified user id. */
+export type RateLimitFor = (userId: string) => RateLimit;
 
 /**
  * Verify the Supabase session with Auth first, then execute private-schema
@@ -37,35 +47,33 @@ export async function withCurrentUser<T>(
     userId: string,
     accessToken: string,
   ) => Promise<T>,
+  rateLimit?: RateLimitFor,
 ): Promise<T> {
   const identity = await verifiedCurrentUser();
   if (!identity) throw new SignInRequired();
   return withAppRole(
     (db) => operation(db, identity.user.id, identity.accessToken),
     identity.user.id,
+    rateLimit?.(identity.user.id),
   );
 }
 
 export async function withAppRole<T>(
   operation: (db: PoolClient) => Promise<T>,
   userId?: string,
+  rateLimit?: RateLimit,
 ): Promise<T> {
   const client = await databasePool().connect();
   try {
-    await client.query("begin");
-    await client.query("set local role ost_web_app");
-    const claims = JSON.stringify(
-      userId ? { sub: userId, role: "authenticated" } : { role: "anon" },
-    );
-    await client.query(
-      "select set_config('request.jwt.claim.sub',$1,true),set_config('request.jwt.claim.role',$2,true),set_config('request.jwt.claims',$3,true)",
-      [userId ?? "", userId ? "authenticated" : "anon", claims],
-    );
-    const result = await operation(client);
-    await client.query("commit");
-    return result;
+    if (rateLimit) {
+      // A separate transaction, so a failed attempt still counts.
+      const allowed = await asAppRole(client, userId, (db) =>
+        recordRateLimitHit(db, rateLimit),
+      );
+      if (!allowed) throw new SafeDatabaseError("RATE_LIMITED");
+    }
+    return await asAppRole(client, userId, operation);
   } catch (error) {
-    await client.query("rollback").catch(() => undefined);
     if (
       error instanceof HostAccessDenied ||
       error instanceof SafeDatabaseError ||
@@ -86,8 +94,44 @@ export async function withAppRole<T>(
   }
 }
 
+async function asAppRole<T>(
+  client: PoolClient,
+  userId: string | undefined,
+  operation: (db: PoolClient) => Promise<T>,
+): Promise<T> {
+  try {
+    await client.query("begin");
+    await client.query("set local role ost_web_app");
+    const claims = JSON.stringify(
+      userId ? { sub: userId, role: "authenticated" } : { role: "anon" },
+    );
+    await client.query(
+      "select set_config('request.jwt.claim.sub',$1,true),set_config('request.jwt.claim.role',$2,true),set_config('request.jwt.claims',$3,true)",
+      [userId ?? "", userId ? "authenticated" : "anon", claims],
+    );
+    const result = await operation(client);
+    await client.query("commit");
+    return result;
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    throw error;
+  }
+}
+
+async function recordRateLimitHit(
+  db: PoolClient,
+  { action, subject, limit, windowSeconds }: RateLimit,
+): Promise<boolean> {
+  const { rows } = await db.query<{ allowed: boolean }>(
+    "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
+    [action, subject, limit, windowSeconds],
+  );
+  return rows[0]?.allowed === true;
+}
+
 export async function withHost<T>(
   operation: (db: PoolClient, userId: string) => Promise<T>,
+  rateLimit?: RateLimitFor,
 ): Promise<T> {
   return withCurrentUser(async (db, userId) => {
     const { rows } = await db.query<{ authorized: boolean }>(
@@ -95,7 +139,5 @@ export async function withHost<T>(
     );
     if (rows[0]?.authorized !== true) throw new HostAccessDenied();
     return operation(db, userId);
-  });
+  }, rateLimit);
 }
-
-export class HostAccessDenied extends Error {}

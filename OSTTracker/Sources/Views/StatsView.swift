@@ -8,130 +8,130 @@ struct StatsView: View {
     let store: AppStore
 
     var body: some View {
-        if store.leaderboard.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Stats")
-                    .font(.ostDisplay(22, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                Text(store.roundInfo?.needsStart == true
-                     ? "Start a new ranking in Roster to see its stats."
-                     : "Add an OST to see ranking stats here.")
-                    .font(.ostBody(13))
-                    .foregroundStyle(Theme.textDim)
-                Spacer()
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            ScrollView {
+        content(statistics)
+    }
+
+    /// Takes the statistics once per render; every stat rescans scores, so rebuilding them per access was costly.
+    private func content(_ statistics: CompetitionStatistics) -> some View {
+        ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     Text("Stats")
                         .font(.ostDisplay(22, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
 
+                    if store.leaderboard.isEmpty {
+                        Label(store.roundInfo?.needsStart == true ? "Start a ranking in Roster, then add OSTs and ratings to populate these live stats." : "Add an OST to begin. Coverage, charts, and early signals will fill in as votes arrive.", systemImage: "chart.bar.xaxis")
+                            .font(.ostBody(12)).foregroundStyle(Theme.textDim).padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading).background(Theme.cardSurface, in: RoundedRectangle(cornerRadius: 7))
+                    }
+
                     VStack(alignment: .leading, spacing: 12) {
                         sectionLabel("OVERVIEW")
-                        OverviewStripCard(metrics: overviewMetrics)
+                        OverviewStripCard(metrics: overviewMetrics(statistics))
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        sectionLabel("SCORE SPREAD")
+                        DistributionCard(counts: statistics.scoreDistribution, caption: "Outside ratings · rounded to the nearest whole score")
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
                         sectionLabel("SUPERLATIVES")
                         VStack(spacing: 0) {
-                            if let divisive = mostDivisive {
+                            if let divisive = statistics.mostDivisive {
                                 StatTile(
                                     superlative: "MOST DIVISIVE",
                                     value: String(format: "σ %.2f", divisive.stddev ?? 0),
                                     subject: divisive.ost.title
                                 )
                             }
-                            if let consensus = consensusPick {
+                            if let consensus = statistics.consensusPick {
                                 StatTile(
                                     superlative: "CONSENSUS PICK",
                                     value: String(format: "σ %.2f", consensus.stddev ?? 0),
                                     subject: consensus.ost.title
                                 )
                             }
-                            if let top = topRated {
+                            if let top = statistics.topRated {
                                 StatTile(
                                     superlative: "HIGHEST RATED",
                                     value: String(format: "%.2f", top.average ?? 0),
                                     subject: top.ost.title
                                 )
                             }
-                            if let low = lowestRated {
+                            if let low = statistics.lowestRated {
                                 StatTile(
                                     superlative: "LOWEST RATED",
                                     value: String(format: "%.2f", low.average ?? 0),
                                     subject: low.ost.title
                                 )
                             }
-                            if let harsh = harshestRater {
+                            if let harsh = statistics.harshestRater {
                                 StatTile(
                                     superlative: "TOUGHEST RATER",
                                     value: String(format: "%.2f", harsh.average),
                                     subject: harsh.person.name
                                 )
                             }
-                            if let generous = mostGenerousRater {
+                            if let generous = statistics.mostGenerousRater {
                                 StatTile(
                                     superlative: "MOST GENEROUS RATER",
                                     value: String(format: "%.2f", generous.average),
                                     subject: generous.person.name
                                 )
                             }
-                            if let most = mostRated {
+                            if let most = statistics.mostRated {
                                 StatTile(
                                     superlative: "MOST RATED",
                                     value: "\(most.ratingCount)",
                                     subject: most.ost.title
                                 )
                             }
-                            if let curator = topCurator {
+                            if let curator = statistics.topCurator {
                                 StatTile(
                                     superlative: "BEST SUBMITTER",
                                     value: String(format: "%.2f", curator.average),
-                                    subject: "\(curator.person.name), \(curator.count) picks"
+                                    subject: "\(curator.person.name), \(curator.count) \(curator.count == 1 ? "pick" : "picks")"
                                 )
                             }
-                            if let prolific = mostProlificSubmitter {
+                            if let prolific = statistics.mostProlificSubmitter {
                                 StatTile(
                                     superlative: "MOST PROLIFIC SUBMITTER",
                                     value: "\(prolific.count)",
                                     subject: prolific.person.name
                                 )
                             }
+                            if superlativeCount(statistics) == 0 {
+                                Text("More votes are needed for final superlatives. Early score signals below use every available outside rating.")
+                                    .font(.ostBody(12)).foregroundStyle(Theme.textDim).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                            }
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
-                        sectionLabel("RATER GRADING CURVE")
+                        sectionLabel("EARLY RATER AVERAGES")
                         RankedBarChartCard(
-                            caption: "Average score given per rater, self-picks excluded",
-                            rows: gradingCurveRows
+                            caption: "Provisional · any outside votes shown; sample count is listed",
+                            rows: gradingCurveRows(statistics)
                         )
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
-                        sectionLabel("SUBMITTER LEADERBOARD")
+                        sectionLabel("EARLY SUBMITTER AVERAGES")
                         RankedBarChartCard(
-                            caption: "Average score their picks received",
-                            rows: submitterLeaderboardRows
+                            caption: "Provisional · one rated pick is enough to appear",
+                            rows: submitterLeaderboardRows(statistics)
                         )
                     }
 
-                    if scoreDistribution.contains(where: { $0 > 0 }) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            sectionLabel("SCORE SPREAD")
-                            DistributionCard(
-                                counts: scoreDistribution,
-                                caption: "Every score cast across the board, self-ratings excluded"
-                            )
-                        }
+                    VStack(alignment: .leading, spacing: 12) {
+                        sectionLabel("EARLY OST SIGNALS")
+                        RankedBarChartCard(caption: "Outside-rating average per OST · each bar shows its vote count", rows: ostSignalRows(statistics))
                     }
+
                 }
-                .padding(20)
+            .padding(20)
                 .padding(.bottom, bottomClearance)
-            }
         }
     }
 
@@ -150,164 +150,43 @@ struct StatsView: View {
             .kerning(1.4)
     }
 
+    private var statistics: CompetitionStatistics {
+        CompetitionStatistics(leaderboard: store.leaderboard, people: store.people, scores: store.scores)
+    }
+
     // MARK: Overview
 
-    private var totalOsts: Int { store.leaderboard.count }
-
-    /// Mean of per-OST averages (each OST weighted equally regardless of vote count).
-    private var overallAverage: Double? {
-        let averages = store.leaderboard.compactMap(\.average)
-        guard !averages.isEmpty else { return nil }
-        return averages.reduce(0, +) / Double(averages.count)
-    }
-
-    private var avgVotesPerOst: Double {
-        guard !store.leaderboard.isEmpty else { return 0 }
-        let total = store.leaderboard.reduce(0) { $0 + $1.ratingCount }
-        return Double(total) / Double(store.leaderboard.count)
-    }
-
-    private var overviewMetrics: [OverviewMetric] {
+    private func overviewMetrics(_ statistics: CompetitionStatistics) -> [OverviewMetric] {
         [
-            OverviewMetric(label: "OSTS TRACKED", value: "\(totalOsts)"),
-            OverviewMetric(label: "OVERALL AVERAGE", value: overallAverage.map { String(format: "%.2f", $0) } ?? "n/a"),
-            OverviewMetric(label: "RATINGS IN", value: "\(Int((coverage * 100).rounded()))%"),
-            OverviewMetric(label: "PERFECT 10s", value: "\(perfectTenCount)"),
-            OverviewMetric(label: "AVG VOTES / OST", value: String(format: "%.1f", avgVotesPerOst)),
+            OverviewMetric(label: "OSTS TRACKED", value: "\(statistics.totalOsts)"),
+            OverviewMetric(label: "ALL SCORES AVG", value: statistics.overallAverage.map { String(format: "%.2f", $0) } ?? "n/a"),
+            OverviewMetric(label: "OUTSIDE AVG / OST", value: statistics.earlyOverallAverage.map { String(format: "%.2f", $0) } ?? "n/a"),
+            OverviewMetric(label: "VOTE COVERAGE", value: "\(Int((statistics.coverage * 100).rounded()))%"),
+            OverviewMetric(label: "PERFECT 10s", value: "\(statistics.perfectTenCount)"),
+            OverviewMetric(label: "AVG VOTES / OST", value: String(format: "%.1f", statistics.avgVotesPerOst)),
         ]
-    }
-
-    // MARK: Derived superlatives
-
-    /// Highest average, needs a real verdict (≥2 votes) so a lone self-10
-    /// doesn't crown a track.
-    private var topRated: RankEntry? {
-        store.leaderboard
-            .filter { $0.average != nil && $0.ratingCount >= 2 }
-            .max { ($0.average ?? 0) < ($1.average ?? 0) }
-    }
-
-    private var lowestRated: RankEntry? {
-        store.leaderboard
-            .filter { $0.average != nil && $0.ratingCount >= 2 }
-            .min { ($0.average ?? 0) < ($1.average ?? 0) }
-    }
-
-    private var mostRated: RankEntry? {
-        store.leaderboard.max { $0.ratingCount < $1.ratingCount }
-    }
-
-    /// Every submitter with ≥2 rated picks, ranked by average of their OST averages.
-    private var submitterAverages: [(person: Person, average: Double, count: Int)] {
-        var byPerson: [Int: [Double]] = [:]
-        for entry in store.leaderboard {
-            guard let sub = entry.ost.submitterId, let avg = entry.average,
-                  entry.ratingCount >= 2 else { continue }
-            byPerson[sub, default: []].append(avg)
-        }
-        return byPerson.compactMap { id, avgs -> (Person, Double, Int)? in
-            guard avgs.count >= 2, let person = store.people.first(where: { $0.id == id }) else { return nil }
-            return (person, avgs.reduce(0, +) / Double(avgs.count), avgs.count)
-        }
-        .sorted { $0.1 > $1.1 }
-    }
-
-    private var topCurator: (person: Person, average: Double, count: Int)? {
-        submitterAverages.first
-    }
-
-    private var mostProlificSubmitter: (person: Person, count: Int)? {
-        var counts: [Int: Int] = [:]
-        for entry in store.leaderboard {
-            if let sub = entry.ost.submitterId { counts[sub, default: 0] += 1 }
-        }
-        guard let best = counts.max(by: { $0.value < $1.value }),
-              let person = store.people.first(where: { $0.id == best.key }) else { return nil }
-        return (person, best.value)
-    }
-
-    /// Count each score 1…10 across all non-self ratings (index 0 == score 1).
-    private var scoreDistribution: [Int] {
-        let submitters = submitterByOst
-        var counts = [Int](repeating: 0, count: 10)
-        for (ostID, raters) in store.scores {
-            for (raterID, score) in raters where submitters[ostID] != raterID {
-                // Fractional scores count toward nearest whole bucket.
-                let bucket = Int(score.rounded())
-                if (1...10).contains(bucket) { counts[bucket - 1] += 1 }
-            }
-        }
-        return counts
-    }
-
-    /// ost id -> submitter id, excluding auto self-10s from rater stats.
-    private var submitterByOst: [Int: Int] {
-        Dictionary(uniqueKeysWithValues: store.leaderboard.compactMap { entry in
-            entry.ost.submitterId.map { (entry.ost.id, $0) }
-        })
-    }
-
-    private var mostDivisive: RankEntry? {
-        store.leaderboard
-            .filter { ($0.stddev ?? 0) > 0 && $0.ratingCount >= 2 }
-            .max { ($0.stddev ?? 0) < ($1.stddev ?? 0) }
-    }
-
-    private var consensusPick: RankEntry? {
-        store.leaderboard
-            .filter { $0.stddev != nil && $0.ratingCount >= 2 }
-            .min { ($0.stddev ?? 0) < ($1.stddev ?? 0) }
-    }
-
-    /// Per-person average scores GIVEN, excluding own submissions.
-    private var raterAverages: [(person: Person, average: Double, count: Int)] {
-        let submitters = submitterByOst
-        return store.people.compactMap { person in
-            var given: [Double] = []
-            for (ostID, raters) in store.scores {
-                guard submitters[ostID] != person.id, let score = raters[person.id] else { continue }
-                given.append(score)
-            }
-            guard given.count >= 3 else { return nil }   // too few to be a verdict
-            let average = given.reduce(0, +) / Double(given.count)
-            return (person, average, given.count)
-        }
-    }
-
-    private var harshestRater: (person: Person, average: Double, count: Int)? {
-        raterAverages.min { $0.average < $1.average }
-    }
-
-    private var mostGenerousRater: (person: Person, average: Double, count: Int)? {
-        raterAverages.max { $0.average < $1.average }
-    }
-
-    private var perfectTenCount: Int {
-        let submitters = submitterByOst
-        return store.scores.reduce(0) { total, item in
-            let (ostID, raters) = item
-            return total + raters.filter { $0.value == 10 && submitters[ostID] != $0.key }.count
-        }
-    }
-
-    private var totalCells: Int { store.people.count * store.leaderboard.count }
-    private var filledCells: Int { store.scores.values.reduce(0) { $0 + $1.count } }
-    private var coverage: Double {
-        totalCells > 0 ? Double(filledCells) / Double(totalCells) : 0
     }
 
     // MARK: Graph rows
 
-    private var gradingCurveRows: [BarRowData] {
-        raterAverages
-            .sorted { $0.average > $1.average }
-            .map { BarRowData(id: $0.person.id, label: $0.person.name, value: $0.average, detail: "\($0.count) given") }
+    private func gradingCurveRows(_ statistics: CompetitionStatistics) -> [BarRowData] {
+        statistics.earlyRaterAverages.map { BarRowData(id: $0.person.id, label: $0.person.name, value: $0.average, detail: $0.count == 1 ? "1 vote" : "\($0.count) votes") }
     }
 
-    private var submitterLeaderboardRows: [BarRowData] {
-        submitterAverages.map {
-            BarRowData(id: $0.0.id, label: $0.0.name, value: $0.1, detail: "\($0.2) picks")
+    private func submitterLeaderboardRows(_ statistics: CompetitionStatistics) -> [BarRowData] {
+        statistics.earlySubmitterAverages.map {
+            BarRowData(id: $0.0.id, label: $0.0.name, value: $0.1, detail: $0.2 == 1 ? "1 pick" : "\($0.2) picks")
         }
+    }
+
+    private func ostSignalRows(_ statistics: CompetitionStatistics) -> [BarRowData] {
+        statistics.earlyOSTSignals.map { BarRowData(id: $0.entry.id, label: $0.entry.ost.title, value: $0.average, detail: $0.count == 1 ? "1 vote" : "\($0.count) votes") }
+    }
+
+    private func superlativeCount(_ statistics: CompetitionStatistics) -> Int {
+        [statistics.mostDivisive != nil, statistics.consensusPick != nil, statistics.topRated != nil, statistics.lowestRated != nil,
+         statistics.harshestRater != nil, statistics.mostGenerousRater != nil, statistics.mostRated != nil,
+         statistics.topCurator != nil, statistics.mostProlificSubmitter != nil].filter { $0 }.count
     }
 }
 
@@ -438,6 +317,8 @@ private struct BarRowData: Identifiable {
 private struct BarRow: View {
     let data: BarRowData
     let index: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
 
     var body: some View {
         Group {
@@ -480,6 +361,7 @@ private struct BarRow: View {
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
+        .onAppear { appeared = true }
     }
 
     private var bar: some View {
@@ -488,7 +370,9 @@ private struct BarRow: View {
                 Rectangle().fill(Theme.bg)
                 Rectangle()
                     .fill(Theme.accent)
-                    .frame(width: geo.size.width * CGFloat(min(max(data.value, 0), 10) / 10))
+                    .frame(width: geo.size.width * CGFloat(appeared ? min(max(data.value, 0), 10) / 10 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.65).delay(Double(min(index, 10)) * 0.04), value: appeared)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: data.value)
             }
         }
         .frame(height: 8)
@@ -510,7 +394,7 @@ private struct RankedBarChartCard: View {
                 .kerning(0.6)
 
             if rows.isEmpty {
-                Text("Not enough data yet")
+                Text("No outside ratings yet · this chart fills in after the first vote.")
                     .font(.ostBody(12))
                     .foregroundStyle(Theme.textDim)
             } else {
@@ -535,6 +419,8 @@ private struct HistogramBar: View {
     let maxCount: Int
     let isMode: Bool
     let index: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -542,14 +428,22 @@ private struct HistogramBar: View {
                 .font(.ostMono(10))
                 .foregroundStyle(Theme.textDim)
                 .opacity(count > 0 ? 1 : 0.4)
-            Rectangle()
-                .fill(isMode ? Theme.accent : Theme.textDim.opacity(0.45))
-                .frame(height: max(4, CGFloat(count) / CGFloat(maxCount) * 120))
+            ZStack(alignment: .bottom) {
+                Rectangle().fill(Theme.textDim.opacity(0.08))
+                Rectangle()
+                    .fill(isMode ? Theme.accent : Theme.textDim.opacity(0.45))
+                    .frame(height: appeared ? max(2, CGFloat(count) / CGFloat(maxCount) * 120) : 2)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.7).delay(Double(index) * 0.035), value: appeared)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: count)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: maxCount)
+            }
+            .frame(height: 120)
             Text("\(score)")
                 .font(.ostMono(10, weight: .bold))
                 .foregroundStyle(Theme.textPrimary)
         }
         .frame(maxWidth: .infinity)
+        .onAppear { appeared = true }
     }
 }
 
@@ -567,6 +461,11 @@ private struct DistributionCard: View {
                 .font(.ostMono(10, weight: .medium))
                 .foregroundStyle(Theme.textDim)
                 .kerning(0.6)
+            if counts.allSatisfy({ $0 == 0 }) {
+                Text("No outside ratings yet · the graph will grow as votes are added.")
+                    .font(.ostBody(12))
+                    .foregroundStyle(Theme.textDim)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 ForEach(Array(counts.enumerated()), id: \.offset) { i, count in
                     HistogramBar(

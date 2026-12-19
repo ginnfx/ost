@@ -2,6 +2,7 @@ import { verifyRegistrationResponse } from "@simplewebauthn/server";
 import { cookies } from "next/headers";
 import { z } from "zod";
 import { establishSupabaseSession } from "@/lib/server/magic-session";
+import { discardPasswordCredentials } from "@/lib/server/host-credentials";
 import { withAppRole } from "@/lib/server/database";
 import { privateJson, sameOriginRequest, unavailable } from "@/lib/server/http";
 import {
@@ -61,6 +62,20 @@ export async function POST(request: Request) {
         )
         .then((r) => r.rows[0]!.complete_host_recovery),
     );
+    // Passkeys and sessions are gone; also drop any password or email that a
+    // stolen token may have set. Done after the sessions are deleted.
+    try {
+      await discardPasswordCredentials(hostId);
+    } catch {
+      console.error(JSON.stringify({ event: "host_credential_reset_failed" }));
+      return privateJson(
+        {
+          error:
+            "Your new passkey was saved, but the old password could not be cleared. Sign in with the new passkey, then choose End all sessions.",
+        },
+        500,
+      );
+    }
     await establishSupabaseSession(hostId);
     store.set(COOKIE, "", {
       httpOnly: true,

@@ -43,6 +43,8 @@ if (-not (Test-Path (Join-Path $Out "OSTTracker.exe"))) {
 $Tag = "20260623"
 $Asset = if ($Arch -eq "arm64") { "cpython-3.11.15+$Tag-aarch64-pc-windows-msvc-install_only.tar.gz" }
          else                    { "cpython-3.11.15+$Tag-x86_64-pc-windows-msvc-install_only.tar.gz" }
+$Sha256 = if ($Arch -eq "arm64") { "047ba6cc431f9ace9a8b2cb4d74546dd439118a7e9340fdec0b466ecb82c4cb5" }
+          else                    { "7e0a8abfee952efc63dff290022a73f0185b586f522678ae7a757a56f23c289b" }
 $Url = "https://github.com/astral-sh/python-build-standalone/releases/download/$Tag/$Asset"
 $Archive = Join-Path $RuntimeDir $Asset
 $RuntimeStaged = Join-Path $RuntimeDir "python-$Arch"
@@ -51,6 +53,10 @@ New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 if (-not (Test-Path $Archive)) {
     Write-Host "fetching $Asset"
     Invoke-WebRequest -Uri $Url -OutFile $Archive
+}
+if ((Get-FileHash -Algorithm SHA256 -Path $Archive).Hash -ne $Sha256) {
+    Remove-Item -Force $Archive
+    throw "Checksum mismatch for $Asset"
 }
 if (-not (Test-Path $RuntimeStaged)) {
     tar -xzf $Archive -C $RuntimeDir

@@ -104,7 +104,11 @@ struct DetailView: View {
                     }
                 }
             } message: {
-                Text("Its ratings will also be deleted. This can't be undone.")
+                #if os(macOS)
+                Text("Its ratings, history and batch references will also be deleted. Any converted video in OST Conversions will be moved to the Trash. The deletion can't be undone.")
+                #else
+                Text("Its ratings, history and batch references will also be deleted. This can't be undone.")
+                #endif
             }
             // `self.` is required: `entry` is shadowed above by the
             // unwrapped local, but the live optional lookup is what must be
@@ -362,7 +366,7 @@ struct RatingRow: View {
     var celebrationTrigger: Int = 0
     let onSet: (Double?) -> Void
 
-    @State private var text = ""
+    @State private var draft = RatingDraft()
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -382,7 +386,7 @@ struct RatingRow: View {
                     .foregroundStyle(Theme.accent)
             }
             Spacer()
-            TextField("Score", text: $text)
+            TextField("Score", text: $draft.text)
                 .textFieldStyle(.plain)
                 .font(.ostMono(20, weight: .bold))
                 .multilineTextAlignment(.center)
@@ -399,9 +403,9 @@ struct RatingRow: View {
                 .keyboardType(.decimalPad)
                 #endif
                 .onSubmit { commit() }
-                .onAppear { text = score.map(\.scoreLabel) ?? "" }
+                .onAppear { draft.load(score) }
                 .onChange(of: score) { _, newValue in
-                    if !isFocused { text = newValue.map(\.scoreLabel) ?? "" }
+                    draft.scoreChanged(to: newValue, isFocused: isFocused)
                 }
                 .onChange(of: isFocused) { _, focused in
                     if !focused { commit() }
@@ -413,17 +417,6 @@ struct RatingRow: View {
     }
 
     private func commit() {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else {
-            if score != nil { onSet(nil) }
-            return
-        }
-        guard let value = Double(trimmed.replacingOccurrences(of: ",", with: ".")) else {
-            text = score.map(\.scoreLabel) ?? ""  // junk input: revert
-            return
-        }
-        let clamped = (min(10, max(0, value)) * 100).rounded() / 100
-        text = clamped.scoreLabel
-        if clamped != score { onSet(clamped) }
+        if case .save(let value) = draft.commit(current: score) { onSet(value) }
     }
 }

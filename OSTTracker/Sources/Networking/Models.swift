@@ -9,7 +9,20 @@ import Foundation
 nonisolated struct Person: Codable, Sendable, Identifiable, Hashable {
     let id: Int
     let name: String
+    var instagramUsername: String? = nil
+    var instagramAliases: [String] = []
+    init(id: Int, name: String, instagramUsername: String? = nil, instagramAliases: [String] = []) {
+        self.id = id; self.name = name; self.instagramUsername = instagramUsername; self.instagramAliases = instagramAliases
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id); name = try c.decode(String.self, forKey: .name)
+        instagramUsername = try c.decodeIfPresent(String.self, forKey: .instagramUsername)
+        instagramAliases = try c.decodeIfPresent([String].self, forKey: .instagramAliases) ?? []
+    }
 }
+
+nonisolated struct InstagramIdentityUpdate: Encodable, Sendable { let username: String?; let aliases: [String] }
 
 nonisolated struct Ost: Codable, Sendable, Identifiable, Hashable {
     let id: Int
@@ -75,6 +88,12 @@ nonisolated struct HistoryEntry: Codable, Sendable, Identifiable, Hashable {
     let batchLabel: String?
     let sender: String?
     let createdAt: String
+    var rank: Int? = nil
+    var score: Double? = nil
+    /// From a demo ranking: shown, never counted. Older backends omit it.
+    var demo: Bool? = nil
+
+    var isDemo: Bool { demo ?? false }
 }
 
 nonisolated struct CoverCandidate: Codable, Sendable, Identifiable, Hashable {

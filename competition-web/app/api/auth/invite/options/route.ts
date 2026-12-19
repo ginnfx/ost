@@ -27,32 +27,36 @@ export async function POST(request: Request) {
   if (!input.success) return unavailable();
   try {
     const digest = sha256(input.data.token);
-    const invite = await withAppRole(async (db) => {
-      const limit = await db.query<{ allowed: boolean }>(
-        "select private.rate_limit_hit($1,$2,$3,$4) as allowed",
-        ["invite", sha256(clientAddress(request)), 15, 3600],
-      );
-      if (!limit.rows[0]?.allowed) throw new SafeDatabaseError("RATE_LIMITED");
-      const { rows } = await db.query<{
-        invite_id: string;
-        email: string;
-        auth_user_id: string | null;
-        expires_at: string;
-        redeemed_at: string | null;
-        revoked_at: string | null;
-      }>("select * from private.lookup_invite($1)", [digest]);
-      const found = rows[0];
-      const userId = found?.auth_user_id;
-      if (
-        !found ||
-        typeof userId !== "string" ||
-        found.redeemed_at ||
-        found.revoked_at ||
-        Date.parse(found.expires_at) <= Date.now()
-      )
-        throw new SafeDatabaseError("RESOURCE_UNAVAILABLE");
-      return { ...found, auth_user_id: userId };
-    });
+    const invite = await withAppRole(
+      async (db) => {
+        const { rows } = await db.query<{
+          invite_id: string;
+          email: string;
+          auth_user_id: string | null;
+          expires_at: string;
+          redeemed_at: string | null;
+          revoked_at: string | null;
+        }>("select * from private.lookup_invite($1)", [digest]);
+        const found = rows[0];
+        const userId = found?.auth_user_id;
+        if (
+          !found ||
+          typeof userId !== "string" ||
+          found.redeemed_at ||
+          found.revoked_at ||
+          Date.parse(found.expires_at) <= Date.now()
+        )
+          throw new SafeDatabaseError("RESOURCE_UNAVAILABLE");
+        return { ...found, auth_user_id: userId };
+      },
+      undefined,
+      {
+        action: "invite",
+        subject: sha256(clientAddress(request)),
+        limit: 15,
+        windowSeconds: 3600,
+      },
+    );
     const { rpID, rpName } = webAuthnConfig();
     const options = await generateRegistrationOptions({
       rpName,

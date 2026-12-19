@@ -174,3 +174,79 @@ def completion_pairs() -> set[tuple[int, int]]:
     completion overview heatmap and the locked-reveal condition."""
     rows = get_db().query("SELECT ost_id, rater_id FROM ratings")
     return {(r["ost_id"], r["rater_id"]) for r in rows}
+
+
+def collector_apply(import_id: str, ranking: str, updates: list[dict]) -> dict:
+    """Compare-and-set approved values and their undo journal in one transaction."""
+    import json
+    import uuid
+    from ost_tracker.db.ost_repo import current_ranking_label
+    uuid.UUID(import_id)
+    if not updates or len(updates) > 2000:
+        raise ValueError("Approve between 1 and 2000 ratings")
+    canonical = json.dumps(updates, sort_keys=True, separators=(",", ":"))
+    with get_db().transaction() as conn:
+        journal = conn.execute("SELECT * FROM collector_imports WHERE import_id = ?", (import_id,)).fetchone()
+        if journal:
+            if journal["ranking"] != ranking or journal["payload"] != canonical or journal["rolled_back"]:
+                raise ValueError("Import identifier is already used by a different or rolled-back batch")
+            return {"import_id": import_id, "applied": len(updates), "status": "already_applied"}
+        if current_ranking_label() != ranking:
+            raise ValueError("The active ranking changed; no ratings were imported")
+        originals = []
+        seen = set()
+        normalized = []
+        for item in updates:
+            ost_id, rater_id, score = item["ost_id"], item["person_id"], item["score"]
+            if (ost_id, rater_id) in seen:
+                raise ValueError("Multiple approved responses for the same participant and OST")
+            seen.add((ost_id, rater_id))
+            if not (MIN_SCORE <= score <= MAX_SCORE):
+                raise ValueError("Score must be between 0 and 10")
+            ost = conn.execute("SELECT title FROM osts WHERE id = ?", (ost_id,)).fetchone()
+            if not ost or ost["title"] != item["title"]:
+                raise ValueError("OST identity changed; review the posted-order snapshot")
+            if not conn.execute("SELECT 1 FROM people WHERE id = ?", (rater_id,)).fetchone():
+                raise ValueError("Participant no longer exists")
+            # CAST keeps the stored text: a datetime cannot go into the JSON journal.
+            row = conn.execute("SELECT score, CAST(updated_at AS TEXT) AS updated_at FROM ratings WHERE ost_id = ? AND rater_id = ?", (ost_id, rater_id)).fetchone()
+            previous = float(row["score"]) if row else None
+            if previous != item.get("expected"):
+                raise ValueError(f"Rating conflict for OST {ost_id}, participant {rater_id}; no values were overwritten")
+            rounded = round(float(score), 2)
+            normalized.append((ost_id, rater_id, int(rounded) if rounded.is_integer() else rounded))
+            originals.append({"ost_id": ost_id, "person_id": rater_id, "score": previous,
+                              "updated_at": row["updated_at"] if row else None, "title": ost["title"], "imported": rounded})
+        conn.executemany("""INSERT INTO ratings (ost_id, rater_id, score, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(ost_id, rater_id) DO UPDATE SET score=excluded.score, updated_at=CURRENT_TIMESTAMP""", normalized)
+        # Retain the exact committed revision, so rollback never erases a subsequent edit.
+        for original in originals:
+            original["imported_at"] = conn.execute("SELECT edit_revision FROM ratings WHERE ost_id=? AND rater_id=?", (original["ost_id"], original["person_id"])).fetchone()[0]
+        conn.execute("INSERT INTO collector_imports (import_id, ranking, payload, original_values) VALUES (?, ?, ?, ?)",
+                     (import_id, ranking, canonical, json.dumps(originals)))
+    return {"import_id": import_id, "applied": len(updates), "status": "applied"}
+
+
+def collector_rollback(import_id: str) -> dict:
+    import json
+    from ost_tracker.db.ost_repo import current_ranking_label
+    with get_db().transaction() as conn:
+        journal = conn.execute("SELECT * FROM collector_imports WHERE import_id=?", (import_id,)).fetchone()
+        if not journal:
+            raise ValueError("Import journal not found")
+        if journal["rolled_back"]:
+            return {"import_id": import_id, "applied": 0, "status": "already_rolled_back"}
+        if journal["ranking"] != current_ranking_label():
+            raise ValueError("Cannot roll back into a different active ranking")
+        originals = json.loads(journal["original_values"])
+        for item in originals:
+            row = conn.execute("SELECT r.score, r.edit_revision, o.title FROM ratings r JOIN osts o ON o.id=r.ost_id WHERE ost_id=? AND rater_id=?", (item["ost_id"], item["person_id"])).fetchone()
+            if not row or row["score"] != item["imported"] or row["title"] != item["title"] or row["edit_revision"] != item["imported_at"]:
+                raise ValueError("A rating changed after import. Rollback stopped without overwriting later edits")
+        for item in originals:
+            if item["score"] is None:
+                conn.execute("DELETE FROM ratings WHERE ost_id=? AND rater_id=?", (item["ost_id"], item["person_id"]))
+            else:
+                conn.execute("UPDATE ratings SET score=?, updated_at=? WHERE ost_id=? AND rater_id=?", (item["score"], item["updated_at"], item["ost_id"], item["person_id"]))
+        conn.execute("UPDATE collector_imports SET rolled_back=1 WHERE import_id=?", (import_id,))
+    return {"import_id": import_id, "applied": len(originals), "status": "rolled_back"}

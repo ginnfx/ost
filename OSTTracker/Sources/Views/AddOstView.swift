@@ -13,6 +13,7 @@ struct AddOstView: View {
     @State private var submitterID: Int?
     @State private var link = ""
     @State private var submitting = false
+    @State private var showBulkImporter = false
     @State private var historyConflict: HistoryEntry?
     @FocusState private var sourceFocused: Bool
 
@@ -68,6 +69,7 @@ struct AddOstView: View {
         }
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(isDirty)
+        .sheet(isPresented: $showBulkImporter) { SubmissionImportView(store: store, defaultSubmitterID: submitterID) }
         .task(id: "\(title)\u{1}\(source)") {
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
@@ -119,10 +121,19 @@ struct AddOstView: View {
                 }
             }
 
-            field("External link", text: $link, placeholder: "YouTube / Spotify URL (optional)")
+            HStack(alignment: .bottom, spacing: 8) {
+                field("External link", text: $link, placeholder: "YouTube / Spotify URL (optional)")
+                PasteButton(payloadType: String.self) { strings in
+                    let pasted = strings.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    Task { @MainActor in if !pasted.isEmpty { link = pasted } }
+                }
+                .labelStyle(.iconOnly)
+            }
 
             Text("Cover art is fetched after adding. The submitter gets a score of 10.")
                 .font(.ostBody(11)).foregroundStyle(Theme.textDim)
+            Button { showBulkImporter = true } label: { Label("Paste multiple submissions…", systemImage: "text.badge.plus") }
+                .buttonStyle(.bordered).disabled(store.people.isEmpty)
 
             HStack {
                 Spacer()

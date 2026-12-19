@@ -47,7 +47,10 @@ public sealed record HistoryEntry(int Id, string Title, string? Source, string? 
 public sealed record PersonIn(string Name);
 public sealed record OstIn(string Title, string? Source = null, int? SubmitterId = null, string? ExternalLink = null);
 public sealed record OstPatch(string? Title = null, string? Source = null, int? SubmitterId = null, string? ExternalLink = null);
-public sealed record RatingIn(int OstId, int RaterId, double? Score);
+// A null score clears the cell, so it must be sent: the shared serializer
+// drops nulls and the API rejects a body without "score".
+public sealed record RatingIn(int OstId, int RaterId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] double? Score);
 public sealed record RatingUpsertList(IReadOnlyList<RatingIn> Ratings);
 public sealed record RevealState(bool Unlocked);
 public sealed record NoteIn(string Title, string? Note = null);

@@ -19,45 +19,29 @@ struct VisualizerView: View {
 
     private var entry: RankEntry? { store.nowPlayingEntry }
     private var isPlaying: Bool { store.playback?.status == .playing }
+    private var accentTint: VisualizerTint? {
+        entry?.ost.coverAccentHex.flatMap(VisualizerTint.init(hex:))?.readable
+    }
     private var accent: Color {
-        entry?.ost.coverAccentHex.map { Color(hex: $0) } ?? Theme.accent
+        accentTint.map { Color(red: $0.red, green: $0.green, blue: $0.blue) } ?? Theme.accent
+    }
+    private var accentHighlight: Color {
+        guard let tint = accentTint?.mixedWithWhite(0.45) else { return Theme.textPrimary }
+        return Color(red: tint.red, green: tint.green, blue: tint.blue)
+    }
+    private var hasLyrics: Bool {
+        lyrics?.synced?.isEmpty == false || lyrics?.plain != nil
     }
 
     var body: some View {
         GeometryReader { geometry in
-            let compact = geometry.size.width < 760
             ZStack(alignment: .topTrailing) {
                 #if os(iOS)
                 phoneBackdrop(in: geometry.size)
                 phonePlayer(in: geometry.size)
                 #else
-                Theme.bg.ignoresSafeArea()
-                HStack(spacing: compact ? 24 : 56) {
-                    VStack(alignment: .leading, spacing: compact ? 20 : 34) {
-                        trackHeader(compact: compact)
-                        if let lines = lyrics?.synced, !lines.isEmpty {
-                            SyncedLyricsView(lines: lines, player: store.player, isPlaying: isPlaying,
-                                             accent: accent, scale: compact ? 0.72 : 1) { time in
-                                Task { await store.seek(to: time) }
-                            }
-                        } else if let plain = lyrics?.plain {
-                            plainLyrics(plain)
-                        } else {
-                            SpectrumView(engine: store.player.spectrum, accent: accent,
-                                         isPlaying: isPlaying, mirrorAroundCenter: true)
-                                .frame(maxWidth: 620)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    if !compact {
-                        coverArtwork(size: min(geometry.size.width * 0.28, 340))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .offset(x: lyrics == nil ? -geometry.size.width * 0.20 : 0)
-                    }
-                }
-                .padding(compact ? 24 : 64)
-                .overlay(alignment: .bottom) { transport.padding(.bottom, 24) }
+                desktopBackdrop(in: geometry.size)
+                desktopPlayer(in: geometry.size)
                 #endif
                 #if os(macOS)
                 Button(action: onClose) {
@@ -94,11 +78,82 @@ struct VisualizerView: View {
         .accessibilityAddTraits(.isModal)
     }
 
-    #if os(iOS)
-    private var hasLyrics: Bool {
-        lyrics?.synced?.isEmpty == false || lyrics?.plain != nil
+    #if os(macOS)
+    private func desktopBackdrop(in size: CGSize) -> some View {
+        ZStack {
+            Theme.bg
+            RadialGradient(colors: [accent.opacity(0.13), .clear], center: .center,
+                           startRadius: 0, endRadius: max(size.width, size.height) * 0.6)
+        }
+        .ignoresSafeArea()
     }
 
+    /// Without lyrics the cover sits in the middle of the window; with them it
+    /// takes the right-hand column.
+    private func desktopPlayer(in size: CGSize) -> some View {
+        let twoColumns = hasLyrics && size.width >= 760
+        return VStack(spacing: 16) {
+            HStack(spacing: 48) {
+                if hasLyrics {
+                    lyricsColumn(compact: !twoColumns)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if !hasLyrics || twoColumns {
+                    VStack(spacing: 14) {
+                        radialStage
+                        trackTitle
+                    }
+                    .frame(maxWidth: twoColumns ? size.width * 0.42 : .infinity, maxHeight: .infinity)
+                }
+            }
+            transport
+        }
+        .padding(.horizontal, 48)
+        .padding(.top, 60)
+        .padding(.bottom, 20)
+    }
+
+    private var trackTitle: some View {
+        VStack(spacing: 5) {
+            Text(entry?.ost.title ?? "Nothing playing")
+                .font(.ostDisplay(28, weight: .bold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(2)
+            Text(entry?.ost.source ?? "")
+                .font(.ostBody(14))
+                .foregroundStyle(Theme.textDim)
+                .lineLimit(1)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 560)
+    }
+
+    @ViewBuilder
+    private func lyricsColumn(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            if compact { trackTitle.frame(maxWidth: .infinity) }
+            if let lines = lyrics?.synced, !lines.isEmpty {
+                SyncedLyricsView(lines: lines, player: store.player, isPlaying: isPlaying,
+                                 accent: accent, scale: compact ? 0.72 : 1) { time in
+                    Task { await store.seek(to: time) }
+                }
+            } else if let plain = lyrics?.plain {
+                plainLyrics(plain)
+            }
+        }
+    }
+    #endif
+
+    private var radialStage: some View {
+        RadialSpectrumView(engine: store.player.spectrum, tint: accent,
+                           highlight: accentHighlight, isPlaying: isPlaying) {
+            CoverImage(path: entry?.ost.coverImagePath,
+                       epoch: store.coverEpoch(for: entry?.ost.id))
+                .scaledToFill()
+        }
+    }
+
+    #if os(iOS)
     private func phoneBackdrop(in size: CGSize) -> some View {
         ZStack {
             Theme.bg
@@ -119,7 +174,7 @@ struct VisualizerView: View {
 
     private func phonePlayer(in size: CGSize) -> some View {
         let showSpectrum = visualizerEnabled && !hasLyrics
-        let artSize = min(size.width - 48, size.height * (showSpectrum ? 0.34 : 0.46), 390)
+        let artSize = min(size.width - 48, size.height * 0.46, 390)
         return VStack(spacing: 0) {
             phoneTopBar
                 .padding(.top, 12)
@@ -139,15 +194,15 @@ struct VisualizerView: View {
                 plainLyrics(plain)
                     .padding(.vertical, 20)
             } else {
-                Spacer(minLength: 16)
-                phoneArtwork(size: artSize)
                 if showSpectrum {
-                    SpectrumView(engine: store.player.spectrum, accent: accent,
-                                 isPlaying: isPlaying, mirrorAroundCenter: true)
-                        .frame(height: 94)
-                        .padding(.top, 18)
+                    radialStage
+                        .frame(maxHeight: .infinity)
+                        .padding(.vertical, 12)
+                } else {
+                    Spacer(minLength: 16)
+                    phoneArtwork(size: artSize)
+                    Spacer(minLength: 18)
                 }
-                Spacer(minLength: 18)
                 phoneTrackInfo(compact: false)
                     .padding(.bottom, 22)
             }
@@ -289,35 +344,6 @@ struct VisualizerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func trackHeader(compact: Bool) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            if compact {
-                coverArtwork(size: 54)
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                Text(entry?.ost.title ?? "Nothing playing")
-                    .font(.ostDisplay(compact ? 22 : 32, weight: .bold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(2)
-                Text(entry?.ost.source ?? "")
-                    .font(.ostBody(14))
-                    .foregroundStyle(Theme.textDim)
-            }
-            Spacer()
-            #if os(iOS)
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.textDim)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close player")
-            #endif
-        }
-    }
-
     private var transport: some View {
         HStack(spacing: 14) {
             Text(format(store.player.position))
@@ -372,15 +398,6 @@ struct VisualizerView: View {
     private func seek(to x: CGFloat, width: CGFloat) {
         let fraction = min(max(x / max(width, 1), 0), 1)
         Task { await store.seek(to: fraction * store.player.duration) }
-    }
-
-    private func coverArtwork(size: CGFloat) -> some View {
-        CoverImage(path: entry?.ost.coverImagePath,
-                   epoch: store.coverEpoch(for: entry?.ost.id))
-            .scaledToFill()
-            .frame(width: size, height: size)
-            .clipShape(Circle())
-            .accessibilityHidden(true)
     }
 
     private func format(_ seconds: Double) -> String {

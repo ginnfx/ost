@@ -6,8 +6,11 @@ protocol OSTBackend: Sendable {
     func waitUntilHealthy(timeout: Duration) async throws
     func syncSnapshot() async throws -> Data
     func applySyncSnapshot(_ snapshot: Data) async throws
+    func importCollectorBatch(_ request: CollectorBatchRequest) async throws -> CollectorBatchResponse
+    func rollbackCollectorBatch(_ importID: String) async throws
     func people() async throws -> [Person]
     func addPerson(name: String) async throws -> Person
+    func updateInstagramIdentity(personID: Int, username: String?, aliases: [String]) async throws -> Person
     func deletePerson(id: Int) async throws
     func addOst(_ new: NewOst) async throws -> Ost
     func deleteOst(id: Int) async throws
@@ -31,6 +34,7 @@ protocol OSTBackend: Sendable {
     func deleteNote(id: Int) async throws
     func history() async throws -> [HistoryEntry]
     func renameHistoryLabel(from oldLabel: String, to newLabel: String) async throws
+    func setHistoryDemo(label: String, demo: Bool) async throws
     func roundStatus() async throws -> RoundStatus
     func startRound(name: String) async throws -> RoundStatus
     func retireChallenge() async throws -> RetireChallenge
@@ -50,8 +54,12 @@ protocol OSTBackend: Sendable {
 }
 
 nonisolated extension OSTBackend {
-    func roundArchive(id: Int) async throws -> RoundArchiveDetail { throw BackendError.healthTimeout }
+    func importCollectorBatch(_ request: CollectorBatchRequest) async throws -> CollectorBatchResponse { throw BackendError.unsupported }
+    func rollbackCollectorBatch(_ importID: String) async throws { throw BackendError.unsupported }
+    func updateInstagramIdentity(personID: Int, username: String?, aliases: [String]) async throws -> Person { throw BackendError.unsupported }
+    func roundArchive(id: Int) async throws -> RoundArchiveDetail { throw BackendError.unsupported }
+    func setHistoryDemo(label: String, demo: Bool) async throws { throw BackendError.unsupported }
     func importCompetitionHistory(sourceId: String, name: String, entries: [CompetitionHistoryEntry]) async throws {
-        throw BackendError.healthTimeout
+        throw BackendError.unsupported
     }
 }

@@ -6,8 +6,6 @@ struct SpectrumView: View {
     let engine: SpectrumEngine
     let accent: Color
     var isPlaying = false
-    var radial = false
-    var mirrorAroundCenter = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(Theme.visualizerKey) private var visualizerEnabled = false
@@ -24,11 +22,10 @@ struct SpectrumView: View {
                 let now = timeline.date.timeIntervalSinceReferenceDate
                 let live = engine.snapshot()
                 let hasSignal = live.contains { $0 > 0.006 }
-                let count = radial ? 96 : max(48, min(84, Int(size.width / 4.3)))
+                let count = max(48, min(84, Int(size.width / 4.3)))
                 let levels = (0..<count).map { index -> CGFloat in
                     let unit = Double(index) / Double(max(count - 1, 1))
-                    let sample = mirrorAroundCenter ? abs(unit - 0.5) * 2 : unit
-                    let band = sample * Double(max(live.count - 1, 0))
+                    let band = unit * Double(max(live.count - 1, 0))
                     let lower = min(Int(band), max(live.count - 1, 0))
                     let upper = min(lower + 1, max(live.count - 1, 0))
                     let blend = band - Double(lower)
@@ -42,11 +39,7 @@ struct SpectrumView: View {
                     return CGFloat(max(silhouette, pow(max(measured, ambient), 0.78) * Double(fxIntensity) * edge))
                 }
 
-                if radial {
-                    drawOrbit(in: &context, size: size, levels: levels)
-                } else {
-                    drawRibbon(in: &context, size: size, levels: levels)
-                }
+                drawRibbon(in: &context, size: size, levels: levels)
             }
         }
         .allowsHitTesting(false)
@@ -101,23 +94,5 @@ struct SpectrumView: View {
         axis.move(to: CGPoint(x: 0, y: midY))
         axis.addLine(to: CGPoint(x: size.width, y: midY))
         context.stroke(axis, with: .color(accent.opacity(0.24)), lineWidth: 0.7)
-    }
-
-    private func drawOrbit(in context: inout GraphicsContext, size: CGSize, levels: [CGFloat]) {
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-        let radius = min(size.width, size.height) * 0.38
-        let maximum = min(size.width, size.height) * 0.09
-        for (index, level) in levels.enumerated() {
-            let angle = CGFloat(index) / CGFloat(levels.count) * .pi * 2 - .pi / 2
-            let direction = CGVector(dx: cos(angle), dy: sin(angle))
-            let length = max(2, maximum * level * 2.5)
-            var ray = Path()
-            ray.move(to: CGPoint(x: center.x + direction.dx * radius,
-                                 y: center.y + direction.dy * radius))
-            ray.addLine(to: CGPoint(x: center.x + direction.dx * (radius + length),
-                                    y: center.y + direction.dy * (radius + length)))
-            context.stroke(ray, with: .color(accent.opacity(0.45 + Double(min(level, 0.5)))),
-                           style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
-        }
     }
 }

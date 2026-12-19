@@ -8,12 +8,14 @@ database, even across app restarts. ``run_pending`` is called at startup.
 
 from __future__ import annotations
 
-from ost_tracker.config import SELF_RATING_SCORE
+from ost_tracker.config import SELF_RATING_SCORE, covers_dir
 from ost_tracker.db import history_repo, ost_repo, rating_repo, settings_repo
 from ost_tracker.db.connection import get_db
+from ost_tracker.db.cover_refs import rebase_cover_paths
 from ost_tracker.db.history_seed_data import SEED_ENTRIES
 from ost_tracker.db.models import HistoryEntry
 from ost_tracker.db.ost_repo import CURRENT_RANKING_LABEL
+from ost_tracker.db.round_people import remember_people
 
 # app_settings flag marking the self-rating backfill as done.
 _SELF_RATINGS_BACKFILLED = "migration_self_ratings_backfilled"
@@ -36,9 +38,21 @@ def run_pending() -> None:
     if not settings_repo.get_bool(_HISTORY_SEEDED):
         seed_history_from_batches()
         settings_repo.set_bool(_HISTORY_SEEDED, True)
+    if not settings_repo.get_bool("migration_history_published_scores_v1"):
+        seed_published_history()
+        settings_repo.set_bool("migration_history_published_scores_v1", True)
     if not settings_repo.get_bool(_HISTORY_BACKFILLED_FROM_OSTS):
         backfill_history_from_current_osts()
         settings_repo.set_bool(_HISTORY_BACKFILLED_FROM_OSTS, True)
+    repair_references()
+
+
+def repair_references() -> None:
+    """Idempotent upkeep on every start: cover paths left pointing at another
+    machine, and names missing from retired rounds."""
+    with get_db().transaction() as conn:
+        rebase_cover_paths(conn, covers_dir())
+        remember_people(conn)
 
 
 def backfill_self_ratings() -> int:
@@ -134,7 +148,7 @@ def backfill_history_from_current_osts() -> int:
     one bulk insert so it can never be re-submitted in a future ranking.
     Skips any (title, source) already present. Returns how many rows were
     added."""
-    existing = history_repo.list_history()
+    existing = history_repo.counted_entries(CURRENT_RANKING_LABEL)
     existing_index: dict = {}
     for entry in existing:
         existing_index.setdefault(_norm_title(entry.title), []).append(entry)
@@ -160,3 +174,39 @@ __all__ = [
     "backfill_history_from_current_osts",
     "SELF_RATING_SCORE",
 ]
+
+
+def _recorded_anywhere(conn, entry: dict) -> bool:
+    """True when the track is already in history under any label: a series the
+    user renamed, or a track backfilled from the roster before it was published."""
+    return conn.execute(
+        "SELECT 1 FROM ost_history WHERE lower(trim(title)) = lower(trim(?)) "
+        "AND lower(trim(coalesce(source, ''))) = lower(trim(?)) LIMIT 1",
+        (entry['title'], entry['source'] or ''),
+    ).fetchone() is not None
+
+
+def seed_published_history() -> None:
+    """Attach published scores to matching seed rows and add missing series.
+
+    Match within a series so the same track can appear in multiple rankings.
+    Keep existing edits and IDs, and leave unrelated history untouched. A
+    series that already exists is never re-filled: a seed entry missing from
+    it was deleted or edited by the user and must not come back.
+    """
+    with get_db().transaction() as conn:
+        existing_labels = {
+            row["batch_label"]
+            for row in conn.execute("SELECT DISTINCT batch_label FROM ost_history")
+        }
+        for entry in SEED_ENTRIES:
+            match = conn.execute(
+                "SELECT id FROM ost_history WHERE batch_label = ? AND lower(trim(title)) = lower(trim(?)) AND lower(trim(coalesce(source, ''))) = lower(trim(?)) LIMIT 1",
+                (entry['batch_label'], entry['title'], entry['source'] or ''),
+            ).fetchone()
+            if match:
+                conn.execute("UPDATE ost_history SET rank = ?, score = ? WHERE id = ? AND rank IS NULL AND score IS NULL",
+                             (entry['rank'], entry['score'], match['id']))
+            elif entry['batch_label'] not in existing_labels and not _recorded_anywhere(conn, entry):
+                conn.execute("INSERT INTO ost_history (title, source, batch_label, sender, rank, score) VALUES (?, ?, ?, ?, ?, ?)",
+                             (entry['title'], entry['source'], entry['batch_label'], entry['sender'], entry['rank'], entry['score']))

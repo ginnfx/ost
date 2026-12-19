@@ -7,6 +7,7 @@ from typing import Optional
 
 from ost_tracker.db import history_repo, people_repo, rating_repo, settings_repo
 from ost_tracker.db.connection import get_db
+from ost_tracker.db.id_floors import next_id
 from ost_tracker.db.models import Ost, OstStats
 from ost_tracker.services import accent, statistics
 
@@ -78,11 +79,11 @@ def add_ost(
     # Commit the OST, its seeded self-rating, and its history exclusion row
     # together. An incomplete write must never leave an OST out of History.
     with get_db().transaction() as conn:
-        cur = conn.execute(
-            "INSERT INTO osts (title, source, submitter_id, external_link) VALUES (?,?,?,?)",
-            (title, source_norm, submitter_id, (external_link or "").strip() or None),
+        ost_id = next_id(conn, "osts")
+        conn.execute(
+            "INSERT INTO osts (id, title, source, submitter_id, external_link) VALUES (?,?,?,?,?)",
+            (ost_id, title, source_norm, submitter_id, (external_link or "").strip() or None),
         )
-        ost_id = cur.lastrowid
         person = conn.execute("SELECT name FROM people WHERE id = ?", (submitter_id,)).fetchone() if submitter_id is not None else None
         if submitter_id is not None:
             conn.execute(
@@ -108,15 +109,19 @@ def update_ost(
     if not title:
         raise ValueError("OST title cannot be empty")
     source_norm = (source or "").strip() or None
+    link_norm = (external_link or "").strip() or None
     current = get_ost(ost_id)
+    stale_page = current is not None and (
+        (current.title, current.source, current.external_link) != (title, source_norm, link_norm)
+    )
     get_db().execute(
         """
         UPDATE osts
-        SET title = ?, source = ?, submitter_id = ?, external_link = ?
+        SET title = ?, source = ?, submitter_id = ?, external_link = ?,
+            playback_watch_url = CASE WHEN ? THEN NULL ELSE playback_watch_url END
         WHERE id = ?
         """,
-        (title, source_norm, submitter_id,
-         (external_link or "").strip() or None, ost_id),
+        (title, source_norm, submitter_id, link_norm, stale_page, ost_id),
     )
     # If the submitter changed to someone with no rating yet, seed theirs too.
     # A previous submitter's seeded 10 is left as a normal rating they gave.
@@ -137,7 +142,7 @@ def _sync_history_entry(
         return
     candidates = [
         e
-        for e in history_repo.find_matches(previous.title, previous.source)
+        for e in history_repo.find_matches(previous.title, previous.source, include_demo=True)
         if e.batch_label == current_ranking_label()
     ]
     if not candidates:
@@ -169,8 +174,25 @@ def set_cover(ost_id: int, cover_image_path: Optional[str], accent_hex: Optional
 
 
 def delete_ost(ost_id: int) -> None:
-    """Delete an OST. Its ratings cascade away via the foreign key."""
-    get_db().execute("DELETE FROM osts WHERE id = ?", (ost_id,))
+    """Delete an OST, its own current-ranking history row and its batch
+    references atomically. Past-batch history is never touched."""
+    db = get_db()
+    label = current_ranking_label()
+    with db.transaction() as conn:
+        row = conn.execute("SELECT title, source FROM osts WHERE id = ?", (ost_id,)).fetchone()
+        if row is None:
+            return
+        conn.execute("DELETE FROM osts WHERE id = ?", (ost_id,))
+        # Normalise both sides in SQL: SQLite's LOWER only folds ASCII, so a
+        # Python-lowered "électro" would never match a stored "Électro".
+        conn.execute(
+            "DELETE FROM ost_history WHERE batch_label = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) "
+            "AND LOWER(TRIM(COALESCE(source, ''))) = LOWER(TRIM(?))",
+            (label, row["title"], row["source"] or ""),
+        )
+        from ost_tracker.services import batches
+
+        batches.remove_ost_references(ost_id, conn)
 
 
 def get_playback_watch_url(ost_id: int) -> Optional[str]:
@@ -185,6 +207,16 @@ def set_playback_watch_url(ost_id: int, url: Optional[str]) -> None:
     playback page for this OST so playback doesn't re-search every open."""
     get_db().execute(
         "UPDATE osts SET playback_watch_url = ? WHERE id = ?", (url, ost_id)
+    )
+
+
+def cache_playback_watch_url(ost: Ost, url: str) -> None:
+    """Store a page resolved for ``ost``, unless the OST was edited while the
+    resolution was running."""
+    get_db().execute(
+        "UPDATE osts SET playback_watch_url = ? "
+        "WHERE id = ? AND title = ? AND source IS ? AND external_link IS ?",
+        (url, ost.id, ost.title, ost.source, ost.external_link),
     )
 
 

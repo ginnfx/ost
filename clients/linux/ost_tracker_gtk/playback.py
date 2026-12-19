@@ -24,6 +24,8 @@ class Playback:
     def __init__(self) -> None:
         Gst.init(None)
         self._bin = None
+        self._paused = False
+        self.stream_url: str | None = None  # what the local sink currently holds
         self._bands: list[float] | None = None
         self._bands_lock = threading.Lock()
         # Probe once: gst-plugins-good may ship without the spectrum element.
@@ -100,23 +102,29 @@ class Playback:
             self._bin.get_bus().add_signal_watch()
             self._bin.get_bus().connect("message::element", self._on_element_message)
         self._bin.set_state(Gst.State.PLAYING)
+        self.stream_url = stream_url
         # Fallback when the stream won't play (yt-dlp missed): browser.
         if watch_url:
-            GLib.timeout_add(8000, lambda: self._fallback(watch_url))
+            armed = self._bin
+            GLib.timeout_add(8000, lambda: self._fallback(watch_url, armed))
 
     def _on_element_message(self, _bus, message: Gst.Message) -> None:
         if message.get_structure().get_name() == "spectrum":
             self._bands_message(message)
 
-    def _fallback(self, watch_url: str) -> None:
-        if self._bin is not None and self._bin.get_state(0)[1] != Gst.State.PLAYING:
+    def _fallback(self, watch_url: str, armed) -> bool:
+        stale = self._bin is not armed or self._paused
+        if not stale and armed.get_state(0)[1] != Gst.State.PLAYING:
             webbrowser.open(watch_url)
+        return False  # one-shot timer
 
     def pause(self) -> None:
+        self._paused = True
         if self._bin is not None:
             self._bin.set_state(Gst.State.PAUSED)
 
     def resume(self) -> None:
+        self._paused = False
         if self._bin is not None:
             self._bin.set_state(Gst.State.PLAYING)
 
@@ -142,5 +150,7 @@ class Playback:
         if self._bin is not None:
             self._bin.set_state(Gst.State.NULL)
             self._bin = None
+        self._paused = False
+        self.stream_url = None
         with self._bands_lock:
             self._bands = None

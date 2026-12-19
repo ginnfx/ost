@@ -12,8 +12,10 @@ final class IOSLocalBackend: OSTBackend {
     private let coversDirectory: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    private var document: [String: Any]
-    private(set) var isFreshInstall: Bool
+    private var document: [String: Any] = [:]
+    private(set) var isFreshInstall = false
+    /// Set while the file on disk cannot be read; blocks every write and sync.
+    private var loadFailure: LocalStateError?
     private var pendingRetirement: (id: String, word: String, expiresAt: Date)?
     private var playbackState = PlaybackState(status: .idle, ostId: nil, streamUrl: nil, watchUrl: nil, position: 0)
 
@@ -26,19 +28,34 @@ final class IOSLocalBackend: OSTBackend {
         try? FileManager.default.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        if let data = try? Data(contentsOf: fileURL),
-           let loaded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           loaded["version"] as? Int == 1, loaded["tables"] is [String: Any] {
-            document = loaded
-            isFreshInstall = false
-        } else {
-            document = Self.emptyDocument
-            isFreshInstall = true
-        }
-        rebaseCachedCoverPaths()
+        loadState()
     }
 
-    private static let tableNames = ["people", "osts", "ratings", "notes", "ost_history", "app_settings", "retired_rounds"]
+    private func loadState() {
+        loadFailure = nil
+        isFreshInstall = false
+        switch LocalStateFile.load(fileURL) {
+        case .missing:
+            document = Self.emptyDocument
+            isFreshInstall = true
+        case .loaded(let loaded):
+            document = loaded
+            rebaseCachedCoverPaths()
+        case .damaged(let error):
+            document = Self.emptyDocument
+            loadFailure = error
+        }
+    }
+
+    /// Mirrors people_repo.update_instagram_identity on the Python backend.
+    private static let maxInstagramAliases = 20
+    /// Handles of deleted people; kept beside the tables so it is never synced.
+    private static let removedKey = "removed_identities"
+    private var removedIdentities: [[String: Any]] { document[Self.removedKey] as? [[String: Any]] ?? [] }
+    private var roster: RetiredPeople.Roster {
+        RetiredPeople.Roster(people: rows("people"), removed: removedIdentities)
+    }
+    private static let tableNames = SnapshotMerge.tableNames
     private static var emptyDocument: [String: Any] {
         ["version": 1, "tables": Dictionary(uniqueKeysWithValues: tableNames.map { ($0, [[String: Any]]()) })]
     }
@@ -64,16 +81,28 @@ final class IOSLocalBackend: OSTBackend {
         try? persist()
     }
 
-    func waitUntilHealthy(timeout: Duration = .seconds(10)) async throws {}
+    func waitUntilHealthy(timeout: Duration = .seconds(10)) async throws {
+        if loadFailure != nil { loadState() }
+        if let loadFailure { throw loadFailure }
+    }
 
     func syncSnapshot() async throws -> Data {
         // File paths point into one device's sandbox; cloud snapshots never
         // contain them. The local file still retains its own cover paths.
+        if let loadFailure { throw loadFailure }
         var portable = document
+        portable.removeValue(forKey: Self.removedKey)
         var tables = portable["tables"] as? [String: [[String: Any]]] ?? [:]
         tables["osts"] = (tables["osts"] ?? []).map { row in
             var copy = row
             copy.removeValue(forKey: "cover_image_path")
+            return copy
+        }
+        // Private Instagram identities stay on this device.
+        tables["people"] = (tables["people"] ?? []).map { row in
+            var copy = row
+            copy.removeValue(forKey: "instagram_username")
+            copy.removeValue(forKey: "instagram_aliases")
             return copy
         }
         tables["retired_rounds"] = (tables["retired_rounds"] ?? []).map { row in
@@ -105,6 +134,16 @@ final class IOSLocalBackend: OSTBackend {
             throw Self.error("Cloud data has an unsupported format.")
         }
         let localTables = rowsByTable
+        incomingTables["people"] = (incomingTables["people"] ?? []).map { row in
+            var copy = row
+            // Sync may have moved this person to another device's id; names are unique.
+            let sameName = (localTables["people"] ?? []).filter { ($0["name"] as? String)?.caseInsensitiveCompare(row["name"] as? String ?? "") == .orderedSame }
+            if let old = sameName.first(where: { Self.int($0["id"]) == Self.int(row["id"]) }) ?? (sameName.count == 1 ? sameName.first : nil) {
+                copy["instagram_username"] = old["instagram_username"]
+                copy["instagram_aliases"] = old["instagram_aliases"]
+            }
+            return copy
+        }
         var paths: [String: String] = Dictionary(uniqueKeysWithValues: (localTables["osts"] ?? []).compactMap { row in
             guard let id = row["id"], let path = row["cover_image_path"] as? String else { return nil }
             return (String(describing: id), path)
@@ -126,12 +165,17 @@ final class IOSLocalBackend: OSTBackend {
             }
             return copy
         }
+        let localArchives = (localTables["retired_rounds"] ?? []).reduce(into: [Int: [String: Any]]()) { result, row in
+            result[Self.int(row["id"])] = RetiredPeople.decode(row["payload"])
+        }
         incomingTables["retired_rounds"] = (incomingTables["retired_rounds"] ?? []).map { row in
             var copy = row
             guard let text = row["payload"] as? String,
-                  let data = text.data(using: .utf8),
-                  var payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  var payload = RetiredPeople.decode(text),
                   var osts = payload["osts"] as? [[String: Any]] else { return copy }
+            if let earlier = localArchives[Self.int(row["id"])] {
+                payload = RetiredPeople.keepingNames(payload, from: earlier)
+            }
             osts = osts.map { ost in
                 var localOst = ost
                 if let id = ost["id"], let path = paths[String(describing: id)] {
@@ -147,10 +191,20 @@ final class IOSLocalBackend: OSTBackend {
             }
             return copy
         }
+        incomingTables["retired_rounds"] = RetiredPeople.remembering(
+            incomingTables["retired_rounds"] ?? [],
+            roster: RetiredPeople.Roster(people: incomingTables["people"] ?? [], removed: removedIdentities),
+            history: incomingTables["ost_history"] ?? []
+        )
         var replacement = incoming
         replacement["tables"] = incomingTables
-        document = replacement
-        try persist()
+        replacement[Self.removedKey] = removedIdentities
+        // Restoring a backup is how a damaged library is recovered: keep a copy first.
+        if loadFailure != nil {
+            try LocalStateFile.preserve(fileURL)
+            loadFailure = nil
+        }
+        try persist(replacement)
     }
 
     func snapshotHasPortableData(_ snapshot: Data) -> Bool {
@@ -163,15 +217,12 @@ final class IOSLocalBackend: OSTBackend {
         document["tables"] as? [String: [[String: Any]]] ?? [:]
     }
     private func rows(_ table: String) -> [[String: Any]] { rowsByTable[table] ?? [] }
-    private func setRows(_ values: [[String: Any]], for table: String) {
-        var tables = rowsByTable
-        tables[table] = values
-        document["tables"] = tables
-    }
     private func persist() throws {
         try persist(document)
     }
+    /// Memory changes only after the whole document is safely on disk.
     private func persist(_ next: [String: Any]) throws {
+        if let loadFailure { throw loadFailure }
         let data = try JSONSerialization.data(withJSONObject: next, options: [.sortedKeys])
         try data.write(to: fileURL, options: .atomic)
         document = next
@@ -183,8 +234,9 @@ final class IOSLocalBackend: OSTBackend {
         target["tables"] = tables
     }
     private func saveRows(_ values: [[String: Any]], for table: String) throws {
-        setRows(values, for: table)
-        try persist()
+        var next = document
+        replaceRows(values, for: table, in: &next)
+        try persist(next)
     }
     private func nextID(_ table: String) -> Int {
         let key = "ost.ios.local-id.\(table)"
@@ -207,6 +259,7 @@ final class IOSLocalBackend: OSTBackend {
     private func decode<T: Decodable>(_ value: Any, as: T.Type) throws -> T {
         try decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: value))
     }
+    private var currentRankingLabel: String { setting("active_round_name") ?? "Current Ranking" }
     private func setting(_ key: String) -> String? {
         rows("app_settings").first { $0["key"] as? String == key }?["value"] as? String
     }
@@ -219,6 +272,24 @@ final class IOSLocalBackend: OSTBackend {
     func people() async throws -> [Person] {
         try decode(rows("people").sorted { ($0["name"] as? String ?? "").localizedCaseInsensitiveCompare($1["name"] as? String ?? "") == .orderedAscending }, as: [Person].self)
     }
+    func updateInstagramIdentity(personID: Int, username: String?, aliases: [String]) async throws -> Person {
+        var people = rows("people")
+        guard let index = people.firstIndex(where: { Self.int($0["id"]) == personID }) else { throw Self.error("Participant not found.") }
+        let cleanUsername = username.map(CollectorIdentityMatcher.normalize).flatMap { $0.isEmpty ? nil : $0 }
+        var seen = Set<String>()
+        let cleanAliases = aliases.map(CollectorIdentityMatcher.normalize).filter { !$0.isEmpty && seen.insert($0).inserted }
+        let clean = [cleanUsername].compactMap { $0 } + cleanAliases
+        guard cleanAliases.count <= Self.maxInstagramAliases, clean.allSatisfy({ $0.range(of: "^[a-z0-9._]{1,30}$", options: .regularExpression) != nil }) else { throw Self.error("Invalid Instagram username or aliases.") }
+        let other = people.filter { Self.int($0["id"]) != personID }
+        for row in other {
+            let existing = ([row["instagram_username"] as? String].compactMap { $0 } + (row["instagram_aliases"] as? [String] ?? [])).map(CollectorIdentityMatcher.normalize)
+            guard Set(existing).isDisjoint(with: clean) else { throw Self.error("Username already belongs to another participant.") }
+        }
+        people[index]["instagram_username"] = cleanUsername as Any? ?? NSNull()
+        people[index]["instagram_aliases"] = cleanAliases
+        try saveRows(people, for: "people")
+        return try decode(people[index], as: Person.self)
+    }
     func addPerson(name: String) async throws -> Person {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw Self.error("Person name cannot be empty.") }
@@ -228,25 +299,91 @@ final class IOSLocalBackend: OSTBackend {
         return Person(id: (values.last?["id"] as? Int) ?? -1, name: cleaned)
     }
     func deletePerson(id: Int) async throws {
-        try saveRows(rows("people").filter { Self.int($0["id"]) != id }, for: "people")
-        try saveRows(rows("ratings").filter { Self.int($0["rater_id"]) != id }, for: "ratings")
-        try saveRows(rows("osts").map { row in var copy = row; if Self.int(row["submitter_id"]) == id { copy["submitter_id"] = NSNull() }; return copy }, for: "osts")
+        var next = document
+        replaceRows(RetiredPeople.remembering(rows("retired_rounds"), roster: roster, history: rows("ost_history")),
+                    for: "retired_rounds", in: &next)
+        if let person = rows("people").first(where: { Self.int($0["id"]) == id }) {
+            next[Self.removedKey] = RetiredPeople.keepingIdentity(of: person, in: removedIdentities)
+        }
+        replaceRows(rows("people").filter { Self.int($0["id"]) != id }, for: "people", in: &next)
+        replaceRows(rows("ratings").filter { Self.int($0["rater_id"]) != id }, for: "ratings", in: &next)
+        replaceRows(rows("osts").map { row in var copy = row; if Self.int(row["submitter_id"]) == id { copy["submitter_id"] = NSNull() }; return copy }, for: "osts", in: &next)
+        try persist(next)
     }
     func addOst(_ new: NewOst) async throws -> Ost {
         let title = new.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw Self.error("OST title cannot be empty.") }
-        guard !rows("ost_history").contains(where: { ($0["title"] as? String)?.localizedCaseInsensitiveCompare(title) == .orderedSame && ((($0["source"] as? String) ?? "").localizedCaseInsensitiveCompare(new.source ?? "") == .orderedSame) }) else { throw Self.error("That OST is already in history.") }
+        guard !OfflineRules.needsNewRanking(roundState: setting("round_state"),
+                                            hasActiveOsts: !rows("osts").isEmpty,
+                                            hasRetiredRounds: !rows("retired_rounds").isEmpty) else {
+            throw Self.error("Start a new ranking before adding OSTs.")
+        }
+        let source = Self.trimmedOrNil(new.source)
+        let counted = DemoRankings.counted(rows("ost_history"), settings: rows("app_settings"))
+        if let match = OfflineRules.historyMatch(title: title, source: source, in: counted) {
+            throw Self.error("\"\(title)\" is already in \(match["batch_label"] as? String ?? "a past ranking").")
+        }
+        if let submitter = new.submitterId, peopleByID[submitter] == nil {
+            throw Self.error("Choose an existing person.")
+        }
         let id = nextID("osts")
         let createdAt = now()
-        let row: [String: Any] = ["id": id, "title": title, "source": new.source ?? NSNull() as Any, "submitter_id": new.submitterId ?? NSNull() as Any, "cover_image_path": NSNull(), "cover_accent_hex": NSNull(), "external_link": new.externalLink ?? NSNull() as Any, "playback_watch_url": NSNull(), "created_at": createdAt]
-        var osts = rows("osts"); osts.append(row); try saveRows(osts, for: "osts")
-        if let submitter = new.submitterId { try upsertRating(ostID: id, raterID: submitter, score: 10) }
-        var history = rows("ost_history"); history.append(["id": nextID("ost_history"), "title": title, "source": new.source ?? NSNull() as Any, "batch_label": "Current Ranking", "sender": peopleByID[new.submitterId ?? Int.min]?["name"] ?? NSNull(), "created_at": createdAt]); try saveRows(history, for: "ost_history")
+        let row: [String: Any] = ["id": id, "title": title, "source": source ?? NSNull() as Any, "submitter_id": new.submitterId ?? NSNull() as Any, "cover_image_path": NSNull(), "cover_accent_hex": NSNull(), "external_link": Self.trimmedOrNil(new.externalLink) ?? NSNull() as Any, "playback_watch_url": NSNull(), "created_at": createdAt]
+        // The OST, its self-rating and its history row are saved together.
+        var next = document
+        replaceRows(rows("osts") + [row], for: "osts", in: &next)
+        if let submitter = new.submitterId {
+            replaceRows(OfflineRules.ratings(rows("ratings"), setting: 10, ostID: id, raterID: submitter, newID: { nextID("ratings") }, now: createdAt), for: "ratings", in: &next)
+        }
+        let entry: [String: Any] = ["id": nextID("ost_history"), "title": title, "source": source ?? NSNull() as Any, "batch_label": currentRankingLabel, "sender": peopleByID[new.submitterId ?? Int.min]?["name"] ?? NSNull(), "created_at": createdAt]
+        replaceRows(rows("ost_history") + [entry], for: "ost_history", in: &next)
+        try persist(next)
         return try decode(ostOutput(row), as: Ost.self)
     }
+    private static func trimmedOrNil(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
     func deleteOst(id: Int) async throws {
-        try saveRows(rows("osts").filter { Self.int($0["id"]) != id }, for: "osts")
-        try saveRows(rows("ratings").filter { Self.int($0["ost_id"]) != id }, for: "ratings")
+        guard let deleted = rows("osts").first(where: { Self.int($0["id"]) == id }) else {
+            throw Self.error("OST not found.")
+        }
+        let title = (deleted["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = (deleted["source"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = document
+        replaceRows(rows("osts").filter { Self.int($0["id"]) != id }, for: "osts", in: &next)
+        replaceRows(rows("ratings").filter { Self.int($0["ost_id"]) != id }, for: "ratings", in: &next)
+        // Only this OST's own current-ranking row; past-batch history stays.
+        let label = currentRankingLabel
+        replaceRows(rows("ost_history").filter { row in
+            guard row["batch_label"] as? String == label,
+                  (row["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    .localizedCaseInsensitiveCompare(title) == .orderedSame else { return true }
+            let oldSource = (row["source"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return oldSource.localizedCaseInsensitiveCompare(source) != .orderedSame
+        }, for: "ost_history", in: &next)
+
+        var settings = rows("app_settings")
+        if let raw = settings.first(where: { $0["key"] as? String == "batch_assignment" })?["value"] as? String,
+           let data = raw.data(using: .utf8),
+           var payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let batches = payload["batches"] as? [[Int]] {
+            payload["batches"] = batches.map { $0.filter { $0 != id } }
+            let encoded = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            if let index = settings.firstIndex(where: { $0["key"] as? String == "batch_assignment" }) {
+                settings[index]["value"] = String(data: encoded, encoding: .utf8) ?? raw
+            }
+        }
+        if let raw = settings.first(where: { $0["key"] as? String == "batch_pins" })?["value"] as? String,
+           let data = raw.data(using: .utf8),
+           let pins = try? JSONSerialization.jsonObject(with: data) as? [Int],
+           let encoded = try? JSONSerialization.data(withJSONObject: pins.filter { $0 != id }) {
+            if let index = settings.firstIndex(where: { $0["key"] as? String == "batch_pins" }) {
+                settings[index]["value"] = String(data: encoded, encoding: .utf8) ?? raw
+            }
+        }
+        replaceRows(settings, for: "app_settings", in: &next)
+        try persist(next)
     }
     func coverCandidates(ostID: Int) async throws -> [CoverCandidate] {
         guard let row = rows("osts").first(where: { Self.int($0["id"]) == ostID }) else {
@@ -296,13 +433,19 @@ final class IOSLocalBackend: OSTBackend {
         }
         return try decode(output, as: [Rating].self)
     }
-    func putRating(_ upsert: RatingUpsert) async throws { try upsertRating(ostID: upsert.ostId, raterID: upsert.raterId, score: upsert.score) }
-    func putRatingsBulk(_ upserts: [RatingUpsert]) async throws { for item in upserts { try upsertRating(ostID: item.ostId, raterID: item.raterId, score: item.score) }; try persist() }
-    private func upsertRating(ostID: Int, raterID: Int, score: Double?) throws {
-        guard rows("osts").contains(where: { Self.int($0["id"]) == ostID }), rows("people").contains(where: { Self.int($0["id"]) == raterID }) else { throw Self.error("Choose an existing OST and person.") }
-        guard score == nil || (score! >= 0 && score! <= 10) else { throw Self.error("Score must be between 0 and 10.") }
-        var values = rows("ratings").filter { !(Self.int($0["ost_id"]) == ostID && Self.int($0["rater_id"]) == raterID) }
-        if let score { values.append(["id": nextID("ratings"), "ost_id": ostID, "rater_id": raterID, "score": (score * 100).rounded() / 100, "updated_at": now()]) }
+    func putRating(_ upsert: RatingUpsert) async throws { try upsertRatings([upsert]) }
+    func putRatingsBulk(_ upserts: [RatingUpsert]) async throws { try upsertRatings(upserts) }
+    /// All or nothing: one invalid item leaves every score as it was.
+    private func upsertRatings(_ upserts: [RatingUpsert]) throws {
+        let ostIDs = Set(rows("osts").map { Self.int($0["id"]) })
+        let personIDs = Set(rows("people").map { Self.int($0["id"]) })
+        var values = rows("ratings")
+        for item in upserts {
+            guard ostIDs.contains(item.ostId), personIDs.contains(item.raterId) else { throw Self.error("Choose an existing OST and person.") }
+            guard item.score.map({ $0 >= 0 && $0 <= 10 }) ?? true else { throw Self.error("Score must be between 0 and 10.") }
+            values = OfflineRules.ratings(values, setting: item.score, ostID: item.ostId, raterID: item.raterId,
+                                          newID: { nextID("ratings") }, now: now())
+        }
         try saveRows(values, for: "ratings")
     }
     func revealState() async throws -> RevealState { RevealState(unlocked: setting("reveal_unlocked") == "true") }
@@ -437,7 +580,21 @@ final class IOSLocalBackend: OSTBackend {
         try saveRows(values, for: "notes"); return try decode(values[index], as: Note.self)
     }
     func deleteNote(id: Int) async throws { try saveRows(rows("notes").filter { Self.int($0["id"]) != id }, for: "notes") }
-    func history() async throws -> [HistoryEntry] { try decode(rows("ost_history").sorted { ($0["created_at"] as? String ?? "") > ($1["created_at"] as? String ?? "") }, as: [HistoryEntry].self) }
+    func history() async throws -> [HistoryEntry] {
+        let sorted = rows("ost_history").sorted { ($0["created_at"] as? String ?? "") > ($1["created_at"] as? String ?? "") }
+        return try decode(DemoRankings.annotated(sorted, settings: rows("app_settings")), as: [HistoryEntry].self)
+    }
+    func setHistoryDemo(label: String, demo: Bool) async throws {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw Self.error("Choose a ranking.") }
+        let isLiveRound = setting("round_state") != "retired"
+            && currentRankingLabel.trimmingCharacters(in: .whitespacesAndNewlines) == name
+        let hasEntries = rows("ost_history").contains {
+            ($0["batch_label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == name
+        }
+        guard !demo || isLiveRound || hasEntries else { throw Self.error("That history ranking was not found.") }
+        try saveRows(DemoRankings.setting(demo, label: name, in: rows("app_settings")), for: "app_settings")
+    }
     func renameHistoryLabel(from oldLabel: String, to newLabel: String) async throws {
         let old = oldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let new = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -461,6 +618,7 @@ final class IOSLocalBackend: OSTBackend {
         if let index = settings.firstIndex(where: { $0["key"] as? String == "active_round_name" && $0["value"] as? String == old }) {
             settings[index]["value"] = new
         }
+        settings = DemoRankings.relabeling(settings, from: [old], to: new)
         var archives = rows("retired_rounds")
         for index in archives.indices where (archives[index]["restored_at"] is NSNull || archives[index]["restored_at"] == nil) {
             guard let text = archives[index]["payload"] as? String,
@@ -503,6 +661,12 @@ final class IOSLocalBackend: OSTBackend {
                            needsStart: needsStart,
                            archives: try decode(archives, as: [RoundArchive].self))
     }
+    func roundArchive(id: Int) async throws -> RoundArchiveDetail {
+        guard let row = rows("retired_rounds").first(where: { Self.int($0["id"]) == id }),
+              let payload = row["payload"] as? String else { throw Self.error("Archived ranking not found.") }
+        let status = try await roundStatus()
+        return RoundArchiveDetail(id: id, name: status.archives.first { $0.id == id }?.name ?? "Archived ranking", payloadJson: payload)
+    }
     func startRound(name: String) async throws -> RoundStatus {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned.count <= 80, cleaned.caseInsensitiveCompare("Current Ranking") != .orderedSame else {
@@ -514,6 +678,7 @@ final class IOSLocalBackend: OSTBackend {
         }
         var next = document
         var settings = rows("app_settings").filter { !["active_round_name", "round_state"].contains($0["key"] as? String ?? "") }
+        settings = DemoRankings.setting(false, label: cleaned, in: settings)
         settings.append(["key": "active_round_name", "value": cleaned])
         settings.append(["key": "round_state", "value": "active"])
         replaceRows(settings, for: "app_settings", in: &next)
@@ -575,8 +740,9 @@ final class IOSLocalBackend: OSTBackend {
             }
         }
 
-        let payload: [String: Any] = ["osts": activeOsts, "ratings": activeRatings, "settings": savedSettings,
+        var payload: [String: Any] = ["osts": activeOsts, "ratings": activeRatings, "settings": savedSettings,
                                       "changed_history": changedHistory, "created_history": createdHistory]
+        payload["people"] = RetiredPeople.current(ids: RetiredPeople.ids(in: payload), in: rows("people"))
         let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         let archiveID = nextID("retired_rounds")
         var archives = rows("retired_rounds")
@@ -589,7 +755,10 @@ final class IOSLocalBackend: OSTBackend {
         replaceRows([], for: "ratings", in: &next)
         replaceRows(history, for: "ost_history", in: &next)
         replaceRows(archives, for: "retired_rounds", in: &next)
-        let settings = rows("app_settings").filter { !roundKeys.contains($0["key"] as? String ?? "") }
+        let settings = DemoRankings.relabeling(
+            rows("app_settings").filter { !roundKeys.contains($0["key"] as? String ?? "") },
+            from: [activeLabel], to: label
+        )
         replaceRows(settings + [["key": "round_state", "value": "retired"]], for: "app_settings", in: &next)
         try persist(next)
     }
@@ -616,44 +785,34 @@ final class IOSLocalBackend: OSTBackend {
         settings.append(["key": "round_state", "value": "active"])
         var history = rows("ost_history")
         let historyIDs = Set((payload["changed_history"] as? [Int] ?? []) + (payload["created_history"] as? [Int] ?? []))
+        let oldLabels = history.filter { historyIDs.contains(Self.int($0["id"])) }.compactMap { $0["batch_label"] as? String }
+        settings = DemoRankings.relabeling(settings, from: Array(Set(oldLabels)), to: restoreName)
         history = history.map { row in
             var copy = row
             if historyIDs.contains(Self.int(row["id"])) { copy["batch_label"] = restoreName }
             return copy
         }
         archives[archiveIndex]["restored_at"] = now()
+        let restored = RetiredPeople.restore(payload, roster: roster, history: rows("ost_history"))
+        let repointed = RetiredPeople.repointed(osts: osts, ratings: ratings, mapping: restored.mapping)
         var next = document
-        replaceRows(osts, for: "osts", in: &next)
-        replaceRows(ratings, for: "ratings", in: &next)
+        replaceRows(restored.roster.people, for: "people", in: &next)
+        next[Self.removedKey] = restored.roster.removed
+        replaceRows(repointed.osts, for: "osts", in: &next)
+        replaceRows(repointed.ratings, for: "ratings", in: &next)
         replaceRows(settings, for: "app_settings", in: &next)
         replaceRows(history, for: "ost_history", in: &next)
         replaceRows(archives, for: "retired_rounds", in: &next)
         try persist(next)
     }
     func leaderboard() async throws -> [RankEntry] {
-        let people = peopleByID
-        let ratingsByOst = Dictionary(grouping: rows("ratings"), by: { Self.int($0["ost_id"]) })
-        var entries: [RankEntry] = try rows("osts").map { row in
-            let ost = try decode(ostOutput(row), as: Ost.self)
-            let ratings = ratingsByOst[ost.id] ?? []
-            let scores = ratings.compactMap { $0["score"] as? Double }
-            let average = scores.isEmpty ? nil : scores.reduce(0, +) / Double(scores.count)
-            let _ = people
-            return RankEntry(ost: ost, ratingCount: scores.count, average: average, minimum: scores.min(), maximum: scores.max(), stddev: scores.isEmpty ? nil : (scores.map { pow($0 - (average ?? 0), 2) }.reduce(0, +) / Double(scores.count)).squareRoot(), rank: nil)
+        let osts = try rows("osts").map { try decode(ostOutput($0), as: Ost.self) }
+        let votes = rows("ratings").compactMap { row -> Rating? in
+            let ost = Self.int(row["ost_id"]), rater = Self.int(row["rater_id"])
+            guard ost != Int.min, rater != Int.min, let score = Self.double(row["score"]) else { return nil }
+            return Rating(ostId: ost, raterId: rater, raterName: peopleByID[rater]?["name"] as? String ?? "Unknown person", score: score, updatedAt: row["updated_at"] as? String ?? "")
         }
-        let ranked = entries.filter { $0.average != nil }.sorted { lhs, rhs in
-            if lhs.average != rhs.average { return (lhs.average ?? 0) > (rhs.average ?? 0) }
-            let own: (RankEntry) -> Double = { entry in
-                guard let id = entry.ost.submitterId else { return -.infinity }
-                let ownScores = entries.filter { $0.ost.submitterId == id }.compactMap(\.average)
-                return ownScores.isEmpty ? -.infinity : ownScores.reduce(0, +) / Double(ownScores.count)
-            }
-            if own(lhs) != own(rhs) { return own(lhs) > own(rhs) }
-            return lhs.ost.title.localizedCaseInsensitiveCompare(rhs.ost.title) == .orderedAscending
-        }
-        let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.ost.id, $0.offset + 1) })
-        entries = entries.map { entry in RankEntry(ost: entry.ost, ratingCount: entry.ratingCount, average: entry.average, minimum: entry.minimum, maximum: entry.maximum, stddev: entry.stddev, rank: ranks[entry.ost.id]) }
-        return entries
+        return LeaderboardBuilder.build(osts: osts, ratings: votes)
     }
     private func ostOutput(_ row: [String: Any]) -> [String: Any] {
         var copy = row
@@ -661,7 +820,8 @@ final class IOSLocalBackend: OSTBackend {
         return copy
     }
     private var peopleByID: [Int: [String: Any]] { Dictionary(uniqueKeysWithValues: rows("people").compactMap { row in guard let id = row["id"] as? Int else { return nil }; return (id, row) }) }
-    nonisolated private static func int(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? (value as? Int ?? Int.min) }
+    nonisolated private static func int(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? (value as? Int ?? (value as? String).flatMap(Int.init) ?? Int.min) }
+    nonisolated private static func double(_ value: Any?) -> Double? { (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap(Double.init) }
     func elimination() async throws -> EliminationBoard {
         let parsedThreshold = Int(setting("elimination_threshold") ?? "5") ?? 5
         let threshold = min(20, max(1, parsedThreshold))
