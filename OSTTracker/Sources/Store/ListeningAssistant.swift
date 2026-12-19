@@ -421,8 +421,10 @@ final class ListeningAssistant {
     }
 
     private static func isContextError(_ error: Error) -> Bool {
+        #if compiler(>=6.4)  // the type is new in the 27 SDKs
         if #available(macOS 27.0, iOS 27.0, *), let error = error as? LanguageModelError,
            case .contextSizeExceeded = error { return true }
+        #endif
         if let error = error as? LanguageModelSession.GenerationError,
            case .exceededContextWindowSize = error { return true }
         return false
@@ -432,6 +434,7 @@ final class ListeningAssistant {
         if isContextError(error) {
             return "Apple’s context window filled during these lookups. Narrow the question, or select Ollama in Settings for larger queries."
         }
+        #if compiler(>=6.4)
         if #available(macOS 27.0, iOS 27.0, *), let modelError = error as? LanguageModelError {
             switch modelError {
             case .unsupportedLanguageOrLocale: return "Apple Intelligence doesn’t support the language used in that question."
@@ -439,6 +442,7 @@ final class ListeningAssistant {
             default: break
             }
         }
+        #endif
         if let modelError = error as? LanguageModelSession.GenerationError {
             switch modelError {
             case .unsupportedLanguageOrLocale: return "Apple Intelligence doesn’t support the language used in that question."

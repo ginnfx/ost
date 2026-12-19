@@ -83,7 +83,9 @@ final class AppleAssistantProvider: AssistantModelProvider {
         }
     }
     static func isContextError(_ error: Error) -> Bool {
+        #if compiler(>=6.4)  // the type is new in the 27 SDKs
         if #available(macOS 27, iOS 27, *), let value = error as? LanguageModelError, case .contextSizeExceeded = value { return true }
+        #endif
         if let value = error as? LanguageModelSession.GenerationError, case .exceededContextWindowSize = value { return true }
         return false
     }
