@@ -4,7 +4,7 @@ I made this for rating game soundtracks with friends.
 
 ## tldr
 
-- Roster, OSTs, ratings, and a notes scratchpad in one place
+- Roster, OSTs, ratings, and a notes scratchpad 
 - Daily listening batches that the host can reorder and pin
 - Shows rankings, score spread, rater stats, and slice eliminations
 - Finds cover art, plays audio in the app, and remembers titles from past rounds so they aren't submitted twice
